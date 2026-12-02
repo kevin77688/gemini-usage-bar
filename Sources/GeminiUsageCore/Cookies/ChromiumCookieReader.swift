@@ -181,6 +181,7 @@ struct ChromiumCookieReader {
             column(["is_secure", "secure"], fallback: "0"),
             column(["is_httponly", "httponly"], fallback: "0"),
             column(["has_expires"], fallback: "1"),
+            column(["top_frame_site_key"], fallback: "''"), // absent before partitioned cookies (CHIPS)
         ].joined(separator: ", ")
         let order = columns.contains("creation_utc") ? " ORDER BY creation_utc" : ""
         let sql = "SELECT \(select) FROM cookies\(order)"
@@ -192,6 +193,9 @@ struct ChromiumCookieReader {
         try db.forEachRow(sql) { row in
             let host = row.text(0)
             guard filter.matches(host) else { return }
+            // Partitioned (CHIPS) cookies were set inside another top-level site; they never apply
+            // to a first-party request (the Firefox reader skips them the same way).
+            guard row.text(9).isEmpty else { return }
             let name = row.text(1)
             var value = row.text(2)
             if value.isEmpty {

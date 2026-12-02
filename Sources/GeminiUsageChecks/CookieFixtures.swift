@@ -226,6 +226,8 @@ enum CookieDatabaseFixture {
         var secure = true
         var httpOnly = false
         var created: Int64
+        /// Partition key of a partitioned (CHIPS) cookie, e.g. "https://example.com"; "" = unpartitioned.
+        var topFrameSiteKey = ""
     }
 
     /// Chromium time: microseconds since 1601-01-01.
@@ -267,11 +269,12 @@ enum CookieDatabaseFixture {
             """
             INSERT INTO cookies(creation_utc,host_key,top_frame_site_key,name,value,encrypted_value,path,expires_utc,is_secure,\
             is_httponly,last_access_utc,has_expires,is_persistent,priority,samesite,source_scheme,source_port,last_update_utc,\
-            source_type,has_cross_site_ancestor) VALUES(?,?,'',?,?,?,?,?,?,?,?,?,?,1,-1,2,443,?,0,0)
+            source_type,has_cross_site_ancestor) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,-1,2,443,?,0,?)
             """,
-            [.int(row.created), .text(row.host), .text(row.name), .text(row.value), .blob(row.encrypted), .text(row.path),
+            [.int(row.created), .text(row.host), .text(row.topFrameSiteKey), .text(row.name), .text(row.value), .blob(row.encrypted), .text(row.path),
              .int(expires), .int(row.secure ? 1 : 0), .int(row.httpOnly ? 1 : 0), .int(row.created),
-             .int(row.expires == nil ? 0 : 1), .int(row.expires == nil ? 0 : 1), .int(row.created)]
+             .int(row.expires == nil ? 0 : 1), .int(row.expires == nil ? 0 : 1), .int(row.created),
+             .int(row.topFrameSiteKey.isEmpty ? 0 : 1)]
         )
     }
 

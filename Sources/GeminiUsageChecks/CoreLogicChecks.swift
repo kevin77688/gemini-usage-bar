@@ -1,9 +1,10 @@
 import Foundation
-import GeminiUsageCore
+@_spi(Testing) import GeminiUsageCore
 
 // Owned by the "core-logic" agent: checks for Antigravity (parser, lookup, client), Google status
 // (parser, client), formatting and pace. Deterministic: no network, no real agy, fixed clocks.
 // Opt-in live checks: LIVE_AGY=1 (runs the real `agy -p /usage`), LIVE_STATUS=1 (fetches both feeds).
+// The synthetic Mach-O files written by the lookup checks are only inspected, never executed.
 enum CoreLogicChecks {
     static func run(_ t: CheckRunner) {
         antigravityParser(t)
@@ -211,6 +212,78 @@ enum CoreLogicChecks {
                 applicationDirectories: []
             )
             t.expectEqual(AntigravityClient.locateBinary(customPath: nil, in: pathOnly).map(realPath), realPath(pathAgy), "$PATH searched last")
+            let nothingInstalled = AntigravityClient.SearchContext(
+                environment: [:],
+                homeDirectory: root.appendingPathComponent("empty-home"),
+                systemBinDirectories: [],
+                applicationDirectories: []
+            )
+            t.expectEqual(try AntigravityClient.resolveBinary(customPath: nil, in: pathOnly).path, pathAgy.path, "resolveBinary = locateBinary when found")
+            t.expectThrows("resolveBinary: nothing installed", {
+                _ = try AntigravityClient.resolveBinary(customPath: nil, in: nothingInstalled)
+            }, where: { ($0 as? UsageError) == .toolMissing(AntigravityClient.missingBinaryMessage) })
+
+            // CPU architecture: synthetic Mach-O headers, read but never executed.
+            let arch = root.appendingPathComponent("arch", isDirectory: true)
+            func machO(_ relative: String, _ cpuTypes: [Int32], universal: Bool = false, bigEndian: Bool = false) throws -> URL {
+                let url = arch.appendingPathComponent(relative)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try machOHeader(cpuTypes, universal: universal, bigEndian: bigEndian).write(to: url)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+                return url
+            }
+            let intelThin = try machO("intel-thin/agy", [CPU_TYPE_X86_64])
+            let intelFat = try machO("intel-fat/agy", [CPU_TYPE_X86_64, CPU_TYPE_X86], universal: true)
+            let universalAgy = try machO("universal/agy", [CPU_TYPE_X86_64, CPU_TYPE_ARM64], universal: true)
+            let armThin = try machO("arm-thin/agy", [CPU_TYPE_ARM64])
+            let powerPC = try machO("ppc/agy", [CPU_TYPE_POWERPC], bigEndian: true)
+            t.expectEqual(AntigravityClient.machOCPUTypes(atPath: intelThin.path), [CPU_TYPE_X86_64], "thin x86_64")
+            t.expectEqual(AntigravityClient.machOCPUTypes(atPath: intelFat.path), [CPU_TYPE_X86_64, CPU_TYPE_X86], "universal without arm64")
+            t.expectEqual(AntigravityClient.machOCPUTypes(atPath: universalAgy.path), [CPU_TYPE_X86_64, CPU_TYPE_ARM64], "universal with arm64")
+            t.expectEqual(AntigravityClient.machOCPUTypes(atPath: armThin.path), [CPU_TYPE_ARM64], "thin arm64")
+            t.expectEqual(AntigravityClient.machOCPUTypes(atPath: powerPC.path), [CPU_TYPE_POWERPC], "big-endian thin Mach-O")
+            t.expectEqual(AntigravityClient.machOCPUTypes(atPath: geminiAgy.path), nil, "#! script is not Mach-O")
+            t.expectEqual(AntigravityClient.machOCPUTypes(atPath: arch.path), nil, "directory")
+            t.expectEqual(AntigravityClient.machOCPUTypes(atPath: arch.appendingPathComponent("missing").path), nil, "missing file")
+
+            #if arch(arm64)
+            t.expectEqual(locate(intelThin.path), realPath(geminiAgy), "Intel-only custom agy skipped, lookup continues")
+            t.expectEqual(locate(intelFat.path), realPath(geminiAgy), "universal agy without an arm64 slice skipped")
+            t.expectEqual(locate(powerPC.path), realPath(geminiAgy), "other non-arm64 agy skipped")
+            t.expectEqual(locate(universalAgy.path), realPath(universalAgy), "universal agy with an arm64 slice")
+            t.expectEqual(locate(armThin.path), realPath(armThin), "arm64 agy")
+            t.expectEqual(locate(arch.appendingPathComponent("arm-thin").path), realPath(armThin), "custom directory holding an arm64 agy")
+
+            // Only Intel-only builds around: none is picked, and the error says why.
+            var intelOnly = nothingInstalled
+            intelOnly.environment = ["PATH": intelFat.deletingLastPathComponent().path]
+            func intelMessage(_ url: URL) -> UsageError {
+                .toolMissing("agy at \(url.path) is an Intel-only build, which would need Rosetta. Install the Apple silicon version of Antigravity.")
+            }
+            t.expectEqual(AntigravityClient.locateBinary(customPath: intelThin.path, in: intelOnly), nil, "Intel-only builds are never picked")
+            t.expectThrows("only Intel-only builds", {
+                _ = try AntigravityClient.resolveBinary(customPath: intelThin.path, in: intelOnly)
+            }, where: { ($0 as? UsageError) == intelMessage(intelThin) })
+            t.expectThrows("only an Intel-only build in $PATH", {
+                _ = try AntigravityClient.resolveBinary(customPath: nil, in: intelOnly)
+            }, where: { ($0 as? UsageError) == intelMessage(intelFat) })
+            t.expectThrows("only a PowerPC build: the generic message", {
+                _ = try AntigravityClient.resolveBinary(customPath: powerPC.path, in: nothingInstalled)
+            }, where: { ($0 as? UsageError) == .toolMissing(AntigravityClient.missingBinaryMessage) })
+
+            // App bundle: an Intel-only helper doesn't hide a native one deeper inside.
+            let archApps = root.appendingPathComponent("arch-apps", isDirectory: true)
+            let bundleIntel = archApps.appendingPathComponent("Antigravity.app/Contents/MacOS/agy")
+            let bundleNative = archApps.appendingPathComponent("Antigravity.app/Contents/Resources/tools/agy")
+            for (url, source) in [(bundleIntel, intelThin), (bundleNative, armThin)] {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.copyItem(at: source, to: url)
+            }
+            var bundled = nothingInstalled
+            bundled.applicationDirectories = [archApps]
+            t.expectEqual(AntigravityClient.locateBinary(customPath: nil, in: bundled).map(realPath), realPath(bundleNative),
+                          "bundle search continues past an Intel-only agy")
+            #endif
         }
     }
 
@@ -250,12 +323,20 @@ enum CoreLogicChecks {
                 }
             }
 
-            // Arguments, environment, working directory (created), stdin = /dev/null.
+            // A descriptor this process leaves inheritable (no FD_CLOEXEC); agy must not get it.
+            let marker = open("/dev/null", O_RDONLY)
+            let inheritable = marker >= 0 ? fcntl(marker, F_DUPFD, 40) : -1
+            if marker >= 0 { close(marker) }
+            defer { if inheritable >= 0 { close(inheritable) } }
+            t.expect(inheritable >= 40, "inheritable marker descriptor opened")
+
+            // Arguments, environment, working directory (created), stdin = /dev/null, no stray descriptors.
             let ok = try fakeAgy("agy-ok", """
             if [ "$*" != "-p /usage --output-format json --print-timeout 5s" ]; then echo "unexpected arguments: $*" >&2; exit 2; fi
             if [ "$AGY_CLI_DISABLE_AUTO_UPDATE" != "true" ]; then echo "auto-update not disabled" >&2; exit 3; fi
             if [ "$(/bin/pwd -P)" != "\(expectedWorkdir)" ]; then echo "unexpected working directory" >&2; exit 4; fi
             if IFS= read -r line; then echo "stdin is not empty" >&2; exit 5; fi
+            if [ -e /dev/fd/\(inheritable) ]; then echo "descriptor \(inheritable) leaked into agy" >&2; exit 6; fi
             echo "agy: checking quota" >&2
             /bin/cat "\(fixture.path)"
             """)
@@ -269,6 +350,47 @@ enum CoreLogicChecks {
             t.expect(FileManager.default.fileExists(atPath: workdir.path), "working directory created")
             t.expectEqual(AntigravityClient.locateBinary(customPath: root.appendingPathComponent("agy-ok").path, in: noLookup).map(realPath),
                           realPath(root.appendingPathComponent("agy-ok")))
+            // Every later run must give back its pipes (checked at the end of this suite). The pipes
+            // of the run above close right after it returns.
+            usleep(200_000)
+            let descriptorBaseline = openDescriptorCount()
+
+            // agy is its own responsible process for macOS privacy (TCC) checks, so it can't use
+            // GeminiUsageBar's permissions such as Full Disk Access. Observable only through the
+            // private responsibility API; skipped where it is missing.
+            if let responsiblePID = responsiblePIDFunction() {
+                let pidFile = root.appendingPathComponent("responsible.pid")
+                let release = root.appendingPathComponent("responsible.release")
+                let held = try fakeAgy("agy-responsible", """
+                echo $$ > "\(pidFile.path).tmp" && /bin/mv "\(pidFile.path).tmp" "\(pidFile.path)"
+                i=0
+                while [ ! -f "\(release.path)" ] && [ $i -lt 200 ]; do /bin/sleep 0.05; i=$((i+1)); done
+                /bin/cat "\(fixture.path)"
+                """)
+                let observed = blocking { () async throws -> (child: pid_t, responsible: pid_t, group: pid_t) in
+                    let task = Task { try await held.fetchUsage(timeout: 20) }
+                    var child: pid_t = 0
+                    let deadline = Date().addingTimeInterval(5)
+                    while child == 0, Date() < deadline {
+                        if let pid = readPID(pidFile) { child = pid } else { try await Task.sleep(nanoseconds: 20_000_000) }
+                    }
+                    let responsible = child > 0 ? responsiblePID(child) : -1
+                    let group = child > 0 ? getpgid(child) : -1
+                    FileManager.default.createFile(atPath: release.path, contents: Data())
+                    _ = try await task.value
+                    return (child, responsible, group)
+                }
+                switch observed {
+                case .success(let ids):
+                    t.expect(ids.child > 0, "fake agy recorded its pid")
+                    t.expectEqual(ids.responsible, ids.child, "agy is its own responsible process")
+                    t.expectEqual(ids.group, ids.child, "agy leads its own process group")
+                case .failure(let error):
+                    t.expect(false, "responsibility run failed: \(error)")
+                }
+            } else {
+                print("  (skipped the responsibility check: responsibility_get_pid_responsible_for_pid is unavailable)")
+            }
 
             // ~700 KB on both pipes before the JSON: needs concurrent draining.
             let chatty = try fakeAgy("agy-chatty", """
@@ -286,6 +408,18 @@ enum CoreLogicChecks {
             case .failure(let error): t.expect(false, "chatty agy failed: \(error)")
             }
             t.expect(chattyRun.seconds < 8, "chatty agy finished in \(chattyRun.seconds)s")
+
+            // 9 MB on stderr, past the 8 MB capture limit: the rest is drained and dropped, never
+            // blocking agy, and stdout is still read.
+            let flood = fetch(try fakeAgy("agy-flood", """
+            /usr/bin/head -c 9437184 /dev/zero >&2
+            /bin/cat "\(fixture.path)"
+            """))
+            switch flood.result {
+            case .success(let usage): t.expectEqual(usage.groups.count, 2, "JSON after 9 MB of stderr")
+            case .failure(let error): t.expect(false, "flooding agy failed: \(error)")
+            }
+            t.expect(flood.seconds < 8, "flooding agy finished in \(flood.seconds)s")
 
             // Failures.
             expectFailure(fetch(try fakeAgy("agy-fail", """
@@ -322,10 +456,50 @@ enum CoreLogicChecks {
             let slow = fetch(try fakeAgy("agy-slow", "exec /bin/sleep 30"), timeout: 1)
             expectFailure(slow.result, "timeout") { toolFailedMessage($0) == "agy timed out" }
             t.expect(slow.seconds >= 0.9 && slow.seconds < 4, "SIGTERM after the timeout (took \(slow.seconds)s)")
-            // ...then SIGKILL when SIGTERM is ignored.
-            let stubborn = fetch(try fakeAgy("agy-stubborn", "trap '' TERM\nwhile :; do /bin/sleep 0.2; done"), timeout: 1)
+
+            // ...sent to agy's whole process group, so helpers it started go too. This process
+            // ignores SIGTERM meanwhile: agy must start with default handlers anyway (a shell can't
+            // trap a signal that was ignored when it started, so the trap file proves it).
+            let helperFile = root.appendingPathComponent("helper.pid")
+            let trappedFile = root.appendingPathComponent("helper.trapped")
+            let groupAgy = try fakeAgy("agy-helper", """
+            trap 'echo TERM > "\(trappedFile.path)"; exit 0' TERM
+            /bin/sleep 30 &
+            echo $! > "\(helperFile.path)"
+            wait
+            """)
+            let previousTERM = signal(SIGTERM, SIG_IGN)
+            let grouped = fetch(groupAgy, timeout: 1)
+            signal(SIGTERM, previousTERM)
+            expectFailure(grouped.result, "timeout with a helper") { toolFailedMessage($0) == "agy timed out" }
+            t.expect(FileManager.default.fileExists(atPath: trappedFile.path), "agy has default signal handlers, not this process's SIG_IGN")
+            if let helper = readPID(helperFile) {
+                let gone = waitUntilGone(helper, within: 3)
+                t.expect(gone, "helper in agy's process group terminated too")
+                if !gone { kill(helper, SIGKILL) }
+            } else {
+                t.expect(false, "helper recorded its pid")
+            }
+
+            // ...then SIGKILL when SIGTERM is ignored, well before the 5 s hard deadline. The fake
+            // gives up by itself after ~30 s, so a missing SIGKILL can't leave it running forever.
+            let stubbornFile = root.appendingPathComponent("stubborn.pid")
+            let stubborn = fetch(try fakeAgy("agy-stubborn", """
+            trap '' TERM
+            echo $$ > "\(stubbornFile.path)"
+            i=0
+            while [ $i -lt 150 ]; do /bin/sleep 0.2; i=$((i+1)); done
+            """), timeout: 1)
             expectFailure(stubborn.result, "timeout (TERM ignored)") { toolFailedMessage($0) == "agy timed out" }
-            t.expect(stubborn.seconds >= 2.5 && stubborn.seconds < 8, "SIGKILL ~2 s after SIGTERM (took \(stubborn.seconds)s)")
+            t.expect(stubborn.seconds >= 2.5 && stubborn.seconds < 4.5, "SIGKILL ~2 s after SIGTERM (took \(stubborn.seconds)s)")
+            if let pid = readPID(stubbornFile) {
+                errno = 0
+                let gone = kill(pid, 0) == -1 && errno == ESRCH
+                t.expect(gone, "stubborn agy was killed and reaped")
+                if !gone { kill(pid, SIGKILL) }
+            } else {
+                t.expect(false, "stubborn agy recorded its pid")
+            }
 
             // Task cancellation stops the process promptly.
             let cancellable = try fakeAgy("agy-cancel", "exec /bin/sleep 30")
@@ -338,6 +512,9 @@ enum CoreLogicChecks {
             }
             expectFailure(cancelled, "cancellation") { $0 is CancellationError }
             t.expect(Date().timeIntervalSince(start) < 4, "cancelled promptly")
+
+            let descriptorsAfter = settledDescriptorCount(atMost: descriptorBaseline)
+            t.expect(descriptorsAfter <= descriptorBaseline, "no descriptors leaked (\(descriptorsAfter) open, \(descriptorBaseline) before)")
         }
     }
 
@@ -734,23 +911,120 @@ enum CoreLogicChecks {
     }
 
     final class ResultBox<Value>: @unchecked Sendable {
-        var result: Result<Value, Error>?
+        private let lock = NSLock()
+        private var stored: Result<Value, Error>?
+
+        var result: Result<Value, Error>? {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
+    }
+
+    struct TimedOut: Error, CustomStringConvertible {
+        var seconds: TimeInterval
+        var description: String { "gave up waiting after \(Int(seconds)) s" }
     }
 
     /// Runs async work from the synchronous check runner (the work never needs the main thread).
-    static func blocking<Value: Sendable>(_ body: @escaping @Sendable () async throws -> Value) -> Result<Value, Error> {
+    /// Gives up after `timeout`, so a hang fails the check instead of blocking the run forever.
+    static func blocking<Value: Sendable>(timeout: TimeInterval = 90, _ body: @escaping @Sendable () async throws -> Value) -> Result<Value, Error> {
         let box = ResultBox<Value>()
         let semaphore = DispatchSemaphore(value: 0)
         Task.detached {
+            let result: Result<Value, Error>
             do {
-                box.result = .success(try await body())
+                result = .success(try await body())
             } catch {
-                box.result = .failure(error)
+                result = .failure(error)
             }
+            box.result = result
             semaphore.signal()
         }
-        semaphore.wait()
-        return box.result ?? .failure(CancellationError())
+        guard semaphore.wait(timeout: .now() + timeout) == .success, let result = box.result else {
+            return .failure(TimedOut(seconds: timeout))
+        }
+        return result
+    }
+
+    /// Pid written by a fake agy (`echo $$ > file`).
+    static func readPID(_ url: URL) -> pid_t? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return nil }
+        return pid
+    }
+
+    /// Polls until no process `pid` exists any more.
+    static func waitUntilGone(_ pid: pid_t, within seconds: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while true {
+            errno = 0
+            if kill(pid, 0) == -1 && errno == ESRCH { return true }
+            if Date() >= deadline { return false }
+            usleep(20_000)
+        }
+    }
+
+    /// Descriptors currently open in this process.
+    static func openDescriptorCount() -> Int {
+        let limit = min(Int(getdtablesize()), 65_536)
+        return (0..<Int32(limit)).filter { fcntl($0, F_GETFD) != -1 }.count
+    }
+
+    /// `openDescriptorCount()` once it is at most `limit`, or after 3 s (descriptors of a finished
+    /// run are closed asynchronously, right after it returns).
+    static func settledDescriptorCount(atMost limit: Int) -> Int {
+        let deadline = Date().addingTimeInterval(3)
+        var count = openDescriptorCount()
+        while count > limit, Date() < deadline {
+            usleep(50_000)
+            count = openDescriptorCount()
+        }
+        return count
+    }
+
+    typealias ResponsiblePIDFunction = @convention(c) (pid_t) -> pid_t
+
+    /// `responsibility_get_pid_responsible_for_pid` (private libSystem API), when present.
+    static func responsiblePIDFunction() -> ResponsiblePIDFunction? {
+        // RTLD_DEFAULT is `((void *)-2)`, a macro Swift doesn't import.
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else {
+            return nil
+        }
+        return unsafeBitCast(symbol, to: ResponsiblePIDFunction.self)
+    }
+
+    /// A synthetic Mach-O executable header: thin (little-endian `mach_header_64`, or a big-endian
+    /// 32-bit `mach_header` for PowerPC) or universal (big-endian fat header, one slice per CPU
+    /// type). No load commands: these files are only inspected, never executed.
+    static func machOHeader(_ cpuTypes: [Int32], universal: Bool, bigEndian: Bool = false) -> Data {
+        func encoded(_ words: [UInt32], bigEndian: Bool) -> [UInt8] {
+            words.flatMap { word -> [UInt8] in
+                let little = (0..<4).map { UInt8(truncatingIfNeeded: word >> (8 * $0)) }
+                return bigEndian ? little.reversed() : little
+            }
+        }
+        func padded(_ bytes: [UInt8], to size: Int) -> [UInt8] {
+            bytes + [UInt8](repeating: 0, count: max(0, size - bytes.count))
+        }
+        func thin(_ cpu: Int32) -> [UInt8] {
+            if bigEndian {
+                // magic, cputype, cpusubtype, filetype (MH_EXECUTE), ncmds, sizeofcmds, flags
+                return encoded([0xFEED_FACE, UInt32(bitPattern: cpu), 0, 2, 0, 0, 0], bigEndian: true)
+            }
+            // magic, cputype, cpusubtype, filetype (MH_EXECUTE), ncmds, sizeofcmds, flags, reserved
+            return encoded([0xFEED_FACF, UInt32(bitPattern: cpu), 0, 2, 0, 0, 0, 0], bigEndian: false)
+        }
+        guard universal else { return Data(padded(thin(cpuTypes[0]), to: 4096)) }
+        var header = encoded([0xCAFE_BABE, UInt32(cpuTypes.count)], bigEndian: true)
+        for (index, cpu) in cpuTypes.enumerated() {
+            // fat_arch: cputype, cpusubtype, offset, size, align (2^12)
+            header += encoded([UInt32(bitPattern: cpu), 0, UInt32(4096 * (index + 1)), 4096, 12], bigEndian: true)
+        }
+        var file = padded(header, to: 4096)
+        for cpu in cpuTypes {
+            file += padded(thin(cpu), to: 4096)
+        }
+        return Data(file)
     }
 
     static func makeTemporaryDirectory() throws -> URL {

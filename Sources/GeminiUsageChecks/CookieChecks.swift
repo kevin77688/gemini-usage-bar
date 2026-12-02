@@ -10,6 +10,7 @@ enum CookieChecks {
         pastedHeaders(t)
         sessionDetection(t)
         chromiumImport(t)
+        chromiumPartitionedCookies(t)
         firefoxImport(t)
         safariImport(t)
     }
@@ -403,6 +404,50 @@ enum CookieChecks {
         }
     }
 
+    // MARK: - Chromium partitioned (CHIPS) cookies
+
+    static func chromiumPartitionedCookies(_ t: CheckRunner) {
+        t.suite("Cookies: Chromium partitioned cookies") {
+            let scratch = try CookieScratch()
+            defer { scratch.remove() }
+            typealias Row = CookieDatabaseFixture.ChromiumRow
+
+            let chrome = try CookieSQLiteWriter(path: scratch.homeFile("Library/Application Support/Google/Chrome/Default/Cookies"))
+            try chrome.exec(CookieDatabaseFixture.chromiumSchema)
+            try chrome.exec("INSERT INTO meta VALUES('version','24');")
+            for row in [
+                // Set while Google content was embedded on another site; older than the first-party
+                // NID, so it would win de-duplication if it were read.
+                Row(host: ".google.com", name: "NID", value: "partitioned-3p-value", expires: future, created: 1, topFrameSiteKey: "https://example.com"),
+                Row(host: ".google.com", name: "NID", value: "first-party-nid", expires: future, created: 2),
+                Row(host: ".google.com", name: "SID", value: "fake-sid", expires: future, created: 3),
+                // Partitioned under google.com itself: skipped too, as Firefox's reader does.
+                Row(host: "gemini.google.com", name: "PARTITIONED_ONLY", value: "p", expires: future, created: 4, topFrameSiteKey: "https://google.com"),
+            ] {
+                try CookieDatabaseFixture.insertChromium(row, into: chrome)
+            }
+            chrome.close()
+
+            // A database from before partitioned cookies has no top_frame_site_key column.
+            let legacy = try CookieSQLiteWriter(path: scratch.homeFile("Library/Application Support/Chromium/Default/Cookies"))
+            try legacy.exec(CookieDatabaseFixture.legacyChromiumSchema)
+            try legacy.exec("INSERT INTO meta VALUES('version','9');")
+            try CookieDatabaseFixture.insertChromium(Row(host: ".google.com", name: "SID", value: "legacy-sid", expires: future, created: 1), into: legacy, legacy: true)
+            legacy.close()
+
+            let importer = BrowserCookieImporter(homeDirectory: scratch.home, temporaryDirectory: scratch.tmp) { _ in
+                throw UsageError.keychain("plaintext values need no Keychain")
+            }
+            let cookies = try importer.cookies(for: BrowserProfile(browser: .chrome, profileID: "Default", displayName: "x"), domainSuffixes: ["google.com"])
+            t.expectEqual(cookies.map(\.value), ["first-party-nid", "fake-sid"], "partitioned cookies skipped")
+            t.expectEqual(CookieHeaderBuilder.header(for: usageURL, from: cookies, now: now), "NID=first-party-nid; SID=fake-sid",
+                          "the first-party NID is sent")
+            let legacyCookies = try importer.cookies(for: BrowserProfile(browser: .chromium, profileID: "Default", displayName: "x"), domainSuffixes: ["google.com"])
+            t.expectEqual(legacyCookies.map(\.value), ["legacy-sid"], "database without top_frame_site_key")
+            t.expectEqual(scratch.leftoverTempEntries(), [], "temporary copies deleted")
+        }
+    }
+
     // MARK: - Firefox
 
     static func firefoxImport(_ t: CheckRunner) {
@@ -498,6 +543,19 @@ enum CookieChecks {
                                           ofItemAtPath: scratch.tmp.appendingPathComponent("GeminiUsageBar-cookies-stale").path)
             _ = try importer.cookies(for: profiles[0], domainSuffixes: ["google.com"])
             t.expectEqual(scratch.leftoverTempEntries().sorted(), ["GeminiUsageBar-cookies-fresh", "unrelated"], "stale copy swept")
+
+            // Unreadable database (what missing Full Disk Access looks like) → permissionDenied.
+            if geteuid() != 0 {
+                let database = scratch.home.appendingPathComponent("\(firefoxRoot)/Profiles/abcd1234.default-release/cookies.sqlite")
+                _ = chmod(database.path, 0)
+                t.expectThrows("unreadable Firefox database", {
+                    _ = try importer.cookies(for: profiles[0], domainSuffixes: ["google.com"])
+                }, where: { ($0 as? UsageError) == .permissionDenied(
+                    "GeminiUsageBar can't read Firefox's cookie file. Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security. "
+                        + "If it's already on (for example after updating the app), remove GeminiUsageBar from the list and add it again."
+                ) })
+                _ = chmod(database.path, 0o644)
+            }
         }
     }
 
@@ -552,7 +610,8 @@ enum CookieChecks {
                 t.expectThrows("unreadable Safari file", {
                     _ = try importer.cookies(for: profiles[0], domainSuffixes: ["google.com"])
                 }, where: { ($0 as? UsageError) == .permissionDenied(
-                    "Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security to read Safari cookies."
+                    "Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security to read Safari cookies. "
+                        + "If it's already on (for example after updating the app), remove GeminiUsageBar from the list and add it again."
                 ) })
                 _ = chmod(fileURL.path, 0o600)
             }

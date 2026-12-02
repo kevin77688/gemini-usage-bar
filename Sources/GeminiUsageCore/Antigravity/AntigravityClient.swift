@@ -414,26 +414,52 @@ public final class AntigravityClient: @unchecked Sendable {
     }
 
     /// `locateBinary(customPath:)` against an explicit context. Only executable regular files count;
-    /// `$PATH` (absolute entries) is searched last.
+    /// on Apple silicon, Mach-O files without an arm64 slice (Intel-only builds, which would run
+    /// under Rosetta) are skipped. `$PATH` (absolute entries) is searched last.
     public static func locateBinary(customPath: String?, in context: SearchContext) -> URL? {
+        var intelOnly: [URL] = []
+        return lookup(customPath: customPath, in: context, intelOnly: &intelOnly)
+    }
+
+    /// `locateBinary(customPath:in:)`, throwing `UsageError.toolMissing` when nothing usable is
+    /// found: `missingBinaryMessage`, or, when only Intel-only builds were found, a message naming
+    /// the first of them.
+    public static func resolveBinary(customPath: String?, in context: SearchContext = .current) throws -> URL {
+        var intelOnly: [URL] = []
+        if let binary = lookup(customPath: customPath, in: context, intelOnly: &intelOnly) {
+            return binary
+        }
+        if let intel = intelOnly.first {
+            throw UsageError.toolMissing(
+                "agy at \(intel.path) is an Intel-only build, which would need Rosetta. Install the Apple silicon version of Antigravity."
+            )
+        }
+        throw UsageError.toolMissing(missingBinaryMessage)
+    }
+
+    /// The search behind `locateBinary`; Intel-only candidates it skipped are appended to `intelOnly`.
+    private static func lookup(customPath: String?, in context: SearchContext, intelOnly: inout [URL]) -> URL? {
         let home = context.homeDirectory
         for candidate in [customPath, context.environment["ANTIGRAVITY_CLI_PATH"]] {
-            if let url = resolveUserPath(candidate, home: home) { return url }
+            if let url = resolveUserPath(candidate, home: home, intelOnly: &intelOnly) { return url }
         }
         let fixed = [
             home.appendingPathComponent(".gemini/bin/agy"),
             home.appendingPathComponent(".local/bin/agy"),
         ] + context.systemBinDirectories.map { $0.appendingPathComponent("agy") }
         for url in fixed {
-            if let found = executableFile(url) { return found }
+            if let found = executableFile(url, intelOnly: &intelOnly) { return found }
         }
         for directory in context.applicationDirectories {
             for app in ["Gemini.app", "Antigravity.app"] {
-                if let found = searchBundle(directory.appendingPathComponent(app, isDirectory: true)) { return found }
+                if let found = searchBundle(directory.appendingPathComponent(app, isDirectory: true), intelOnly: &intelOnly) {
+                    return found
+                }
             }
         }
         for entry in (context.environment["PATH"] ?? "").split(separator: ":") where entry.hasPrefix("/") {
-            if let found = executableFile(URL(fileURLWithPath: String(entry), isDirectory: true).appendingPathComponent("agy")) {
+            let url = URL(fileURLWithPath: String(entry), isDirectory: true).appendingPathComponent("agy")
+            if let found = executableFile(url, intelOnly: &intelOnly) {
                 return found
             }
         }
@@ -451,9 +477,7 @@ public final class AntigravityClient: @unchecked Sendable {
 
         // File-system work happens on a background queue, never on the caller's actor.
         let (binary, directory) = try await Self.runInBackground { () throws -> (URL, URL) in
-            guard let binary = Self.locateBinary(customPath: customPath, in: context) else {
-                throw UsageError.toolMissing(Self.missingBinaryMessage)
-            }
+            let binary = try Self.resolveBinary(customPath: customPath, in: context)
             return (binary, Self.prepareWorkingDirectory(workingDirectory ?? Self.defaultWorkingDirectory))
         }
 
@@ -535,7 +559,7 @@ public final class AntigravityClient: @unchecked Sendable {
     }
 
     /// A user-supplied path: an executable, a directory holding `agy` (or `bin/agy`), or an .app bundle.
-    private static func resolveUserPath(_ raw: String?, home: URL) -> URL? {
+    private static func resolveUserPath(_ raw: String?, home: URL, intelOnly: inout [URL]) -> URL? {
         guard var path = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return nil }
         if path == "~" {
             path = home.path
@@ -546,29 +570,42 @@ public final class AntigravityClient: @unchecked Sendable {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else { return nil }
         let url = URL(fileURLWithPath: path, isDirectory: isDirectory.boolValue)
-        guard isDirectory.boolValue else { return executableFile(url) }
-        if url.pathExtension == "app" { return searchBundle(url) }
-        return executableFile(url.appendingPathComponent("agy")) ?? executableFile(url.appendingPathComponent("bin/agy"))
+        guard isDirectory.boolValue else { return executableFile(url, intelOnly: &intelOnly) }
+        if url.pathExtension == "app" { return searchBundle(url, intelOnly: &intelOnly) }
+        return executableFile(url.appendingPathComponent("agy"), intelOnly: &intelOnly)
+            ?? executableFile(url.appendingPathComponent("bin/agy"), intelOnly: &intelOnly)
     }
 
-    private static func executableFile(_ url: URL) -> URL? {
+    /// `url` when it is an executable file this Mac can run natively. On Apple silicon a Mach-O
+    /// file without an arm64 slice is skipped (Intel-only ones are recorded in `intelOnly`): it
+    /// would run under Rosetta, and macOS 27 then warns that GeminiUsageBar won't open in macOS 28.
+    /// Scripts (`#!`) are left to the kernel.
+    private static func executableFile(_ url: URL, intelOnly: inout [URL]) -> URL? {
         var isDirectory: ObjCBool = false
         let manager = FileManager.default
         guard manager.fileExists(atPath: url.path, isDirectory: &isDirectory),
               !isDirectory.boolValue,
               manager.isExecutableFile(atPath: url.path) else { return nil }
+        #if arch(arm64)
+        if let cpuTypes = machOCPUTypes(atPath: url.path), !cpuTypes.contains(CPU_TYPE_ARM64) {
+            if cpuTypes.contains(where: { $0 == CPU_TYPE_X86_64 || $0 == CPU_TYPE_X86 }) {
+                intelOnly.append(url)
+            }
+            return nil
+        }
+        #endif
         return url
     }
 
     /// An executable named `agy` inside `<app>/Contents`, at most 4 levels deep.
-    private static func searchBundle(_ app: URL) -> URL? {
+    private static func searchBundle(_ app: URL, intelOnly: inout [URL]) -> URL? {
         let contents = app.appendingPathComponent("Contents", isDirectory: true)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: contents.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             return nil
         }
         for relative in ["MacOS/agy", "Helpers/agy", "Resources/agy", "Resources/bin/agy", "Resources/app/bin/agy"] {
-            if let found = executableFile(contents.appendingPathComponent(relative)) { return found }
+            if let found = executableFile(contents.appendingPathComponent(relative), intelOnly: &intelOnly) { return found }
         }
         guard let enumerator = FileManager.default.enumerator(
             at: contents,
@@ -579,10 +616,55 @@ public final class AntigravityClient: @unchecked Sendable {
             if enumerator.level >= 4 {
                 enumerator.skipDescendants()
             }
-            if url.lastPathComponent == "agy", let found = executableFile(url) {
+            if url.lastPathComponent == "agy", let found = executableFile(url, intelOnly: &intelOnly) {
                 return found
             }
         }
         return nil
+    }
+
+    // MARK: - Mach-O architectures
+
+    /// The CPU types (`cpu_type_t`) a Mach-O file contains, read from its header without running
+    /// it: one for a thin file, one per slice for a universal ("fat") file. nil when the file is
+    /// not Mach-O (e.g. a `#!` script) or can't be read.
+    @_spi(Testing)
+    public static func machOCPUTypes(atPath path: String) -> [Int32]? {
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        // Enough for any slice table the kernel accepts (it must fit in the first 16 KB page).
+        var bytes = [UInt8](repeating: 0, count: 16 * 1024)
+        let count = bytes.withUnsafeMutableBytes { pread(fd, $0.baseAddress, $0.count, 0) }
+        guard count >= 8 else { return nil }
+        return machOCPUTypes(in: Array(bytes[0..<count]))
+    }
+
+    static func machOCPUTypes(in bytes: [UInt8]) -> [Int32]? {
+        func uint32(at offset: Int, bigEndian: Bool) -> UInt32? {
+            guard offset >= 0, offset + 4 <= bytes.count else { return nil }
+            let word = Array(bytes[offset..<offset + 4])
+            return (bigEndian ? word : word.reversed()).reduce(0) { $0 << 8 | UInt32($1) }
+        }
+        guard let magic = uint32(at: 0, bigEndian: true) else { return nil }
+        switch magic {
+        case 0xCAFE_BABE, 0xCAFE_BABF: // FAT_MAGIC, FAT_MAGIC_64 (always big-endian)
+            let entrySize = magic == 0xCAFE_BABF ? 32 : 20 // fat_arch_64 / fat_arch, cputype first
+            guard let count = uint32(at: 4, bigEndian: true) else { return nil }
+            // More slices than fit in the first page: the kernel refuses it (as it does a Java
+            // class file, which shares the magic), so there is nothing runnable.
+            guard Int(count) <= (16 * 1024 - 8) / entrySize else { return [] }
+            return (0..<Int(count)).compactMap { index in
+                uint32(at: 8 + index * entrySize, bigEndian: true).map { Int32(bitPattern: $0) }
+            }
+        case 0xCFFA_EDFE, 0xCEFA_EDFE: // MH_MAGIC_64, MH_MAGIC stored little-endian (arm64, x86)
+            return uint32(at: 4, bigEndian: false).map { [Int32(bitPattern: $0)] }
+        case 0xFEED_FACF, 0xFEED_FACE: // big-endian thin Mach-O (PowerPC)
+            return uint32(at: 4, bigEndian: true).map { [Int32(bitPattern: $0)] }
+        default:
+            return nil
+        }
     }
 }

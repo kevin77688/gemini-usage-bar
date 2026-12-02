@@ -43,7 +43,8 @@ enum CookieDatabaseSnapshot {
         } catch {
             if CookieFileErrors.isPermissionError(error) {
                 throw UsageError.permissionDenied(
-                    "GeminiUsageBar can't read \(browserName)'s cookie file. Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security."
+                    "GeminiUsageBar can't read \(browserName)'s cookie file. Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security. "
+                        + CookieFileErrors.fullDiskAccessRegrantHint
                 )
             }
             if CookieFileErrors.isMissingFile(error) {
@@ -104,6 +105,11 @@ enum CookieDatabaseSnapshot {
 }
 
 enum CookieFileErrors {
+    /// Appended to the Full Disk Access advice: a rebuilt or updated (re-signed) app no longer
+    /// matches the existing grant, although System Settings still shows it switched on.
+    static let fullDiskAccessRegrantHint =
+        "If it's already on (for example after updating the app), remove GeminiUsageBar from the list and add it again."
+
     static func isPermissionError(_ error: Error) -> Bool {
         posixCode(of: error).map { $0 == EPERM || $0 == EACCES }
             ?? ((error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == NSFileReadNoPermissionError)

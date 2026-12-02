@@ -10,7 +10,8 @@ import Foundation
 /// expiry and creation (Float64, seconds since 2001-01-01), then NUL-terminated strings.
 enum SafariBinaryCookies {
     static let permissionMessage =
-        "Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security to read Safari cookies."
+        "Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security to read Safari cookies. "
+            + CookieFileErrors.fullDiskAccessRegrantHint
 
     private static let cookieHeaderSize = 56
     private static let pageMagic: [UInt8] = [0x00, 0x00, 0x01, 0x00]
