@@ -32,6 +32,18 @@ struct PaceMarker: Equatable {
     }
 }
 
+extension UsageWindow {
+    /// Right after the reset time "Resetting…" is fair: the next refresh brings the new numbers.
+    static let resetGracePeriod: TimeInterval = 2 * 60
+
+    /// True once `resetsAt` is more than `resetGracePeriod` in the past: the numbers are from before
+    /// the reset and no refresh has replaced them yet (e.g. the session expired, or the Mac slept).
+    func isAwaitingDataAfterReset(now: Date) -> Bool {
+        guard let resetsAt else { return false }
+        return now.timeIntervalSince(resetsAt) > Self.resetGracePeriod
+    }
+}
+
 /// Deterministic capsule bar. Not a ProgressView: the native linear one ignores `.tint()` in light
 /// and vibrant rendering and falls back to accent blue.
 struct UsageBarView: View {
@@ -96,6 +108,11 @@ struct UsageWindowRow: View {
     let showCredits: Bool
     let now: Date
 
+    /// The numbers are from before a reset that has since happened: say so, and drop the usage colour.
+    private var isPastReset: Bool {
+        window.isAwaitingDataAfterReset(now: now)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -103,7 +120,12 @@ struct UsageWindowRow: View {
                     .font(.subheadline)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                if let reset = UsageFormatting.resetDescription(window.resetsAt, style: resetStyle, now: now) {
+                if isPastReset {
+                    Text("Reset — waiting for new data")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondaryText)
+                        .lineLimit(1)
+                } else if let reset = UsageFormatting.resetDescription(window.resetsAt, style: resetStyle, now: now) {
                     Text(reset)
                         .font(.caption)
                         .foregroundStyle(Color.secondaryText)
@@ -114,9 +136,9 @@ struct UsageWindowRow: View {
 
             UsageBarView(
                 fraction: window.usedFraction ?? 0,
-                color: .usage(fraction: window.usedFraction),
+                color: isPastReset ? .usageStale : .usage(fraction: window.usedFraction),
                 pace: PaceMarker.make(for: window, enabled: showPace, now: now),
-                accessibilityTitle: title
+                accessibilityTitle: isPastReset ? "\(title), before the reset" : title
             )
 
             HStack(spacing: 8) {
@@ -147,8 +169,15 @@ struct CompactWindowRow: View {
         window.resetsAt == nil && (window.usedFraction ?? 0) == 0
     }
 
+    /// The numbers are from before a reset that has since happened.
+    private var isPastReset: Bool {
+        window.isAwaitingDataAfterReset(now: now)
+    }
+
     private var trailingText: String {
         if notStarted { return "Not started" }
+        // The full "Reset — waiting for new data" doesn't fit this column; it's in the help tag.
+        if isPastReset { return "Reset — waiting" }
         let percent = UsageFormatting.percentString(window.usedFraction)
         guard let resetsAt = window.resetsAt else { return percent }
         return "\(percent) · \(RelativeTime.shortReset(resetsAt, style: resetStyle, now: now))"
@@ -164,9 +193,9 @@ struct CompactWindowRow: View {
 
             UsageBarView(
                 fraction: notStarted ? 0 : (window.usedFraction ?? 0),
-                color: .usage(fraction: window.usedFraction),
+                color: isPastReset ? .usageStale : .usage(fraction: window.usedFraction),
                 pace: notStarted ? nil : PaceMarker.make(for: window, enabled: showPace, now: now),
-                accessibilityTitle: label
+                accessibilityTitle: isPastReset ? "\(label), before the reset" : label
             )
 
             Text(trailingText)
@@ -176,7 +205,9 @@ struct CompactWindowRow: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .frame(width: 84, alignment: .trailing)
-                .help(UsageFormatting.resetDescription(window.resetsAt, style: resetStyle, now: now) ?? "")
+                .help(isPastReset
+                      ? "Reset — waiting for new data"
+                      : UsageFormatting.resetDescription(window.resetsAt, style: resetStyle, now: now) ?? "")
         }
     }
 }

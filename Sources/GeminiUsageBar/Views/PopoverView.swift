@@ -79,8 +79,27 @@ struct PopoverView: View {
         }
     }
 
+    /// A custom agy path is set: if it's wrong, the section stays up to say so (with auto-detect,
+    /// a missing agy just hides the section).
+    private var hasCustomAgyPath: Bool {
+        !settings.antigravityPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var showsAntigravity: Bool {
-        settings.antigravityEnabled && store.antigravityAvailable
+        settings.antigravityEnabled && (store.antigravityAvailable || hasCustomAgyPath)
+    }
+
+    /// When the numbers on screen were fetched: the oldest of the sources shown with data, so a
+    /// fresh Antigravity result can't make hours-old Gemini bars look current.
+    private var dataUpdatedAt: Date? {
+        var fetched: [Date] = []
+        if settings.geminiAppEnabled, !store.needsSetup, let gemini = store.gemini {
+            fetched.append(gemini.fetchedAt)
+        }
+        if showsAntigravity, let antigravity = store.antigravity {
+            fetched.append(antigravity.fetchedAt)
+        }
+        return fetched.min() ?? store.lastRefresh
     }
 
     // MARK: Content
@@ -109,7 +128,8 @@ struct PopoverView: View {
                     error: store.antigravityError,
                     resetStyle: settings.resetTimeStyle,
                     showPace: settings.paceMarkerEnabled,
-                    now: now
+                    now: now,
+                    hasCustomPath: hasCustomAgyPath
                 )
             }
 
@@ -152,7 +172,7 @@ struct PopoverView: View {
 
     private var footer: some View {
         HStack(spacing: 2) {
-            Text(store.isRefreshing ? "Refreshing…" : UsageFormatting.updatedDescription(store.lastRefresh, now: now))
+            Text(store.isRefreshing ? "Refreshing…" : UsageFormatting.updatedDescription(dataUpdatedAt, now: now))
                 .font(.caption)
                 .foregroundStyle(Color.secondaryText)
                 .lineLimit(1)

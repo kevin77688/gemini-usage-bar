@@ -31,6 +31,8 @@ extension Color {
     static let usageGreen = Color(red: 0.13, green: 0.77, blue: 0.37)
     static let usageYellow = Color(red: 1.0, green: 0.8, blue: 0.0)
     static let usageRed = Color(red: 1.0, green: 0.23, blue: 0.19)
+    /// Bar fill for numbers from before a reset: neutral, since they no longer describe the window.
+    static let usageStale = Color.primary.opacity(0.3)
 
     /// Gemini-style blue → violet, used for the plan badge and the setup card.
     static let geminiBlue = Color(red: 0.26, green: 0.52, blue: 0.96)
@@ -351,6 +353,14 @@ enum RelativeTime {
 
     private static let timeFormatter = makeFormatter(template: "jmm")
     private static let dayFormatter = makeFormatter(template: "MMMd")
+    private static let dayTimeFormatter = makeFormatter(template: "MMMdjmm")
+
+    /// "9:02 AM" today, "Dec 1, 9:02 PM" on another day (e.g. "as of …" for old numbers).
+    static func timestamp(_ date: Date, now: Date) -> String {
+        Calendar.current.isDate(date, inSameDayAs: now)
+            ? timeFormatter.string(from: date)
+            : dayTimeFormatter.string(from: date)
+    }
 
     private static func makeFormatter(template: String) -> DateFormatter {
         let formatter = DateFormatter()

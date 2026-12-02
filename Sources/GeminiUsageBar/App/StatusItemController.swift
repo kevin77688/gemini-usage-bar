@@ -80,8 +80,9 @@ final class StatusItemController: NSObject {
         let level = store.menuBarLevel
         let severity = store.statusSeverity
         let style = settings.menuBarStyle
-        // Unknown usage stays neutral: a green icon would suggest "all good".
-        let colorize = settings.colorizeMenuBar && fraction != nil
+        // Unknown usage stays neutral: a green icon would suggest "all good". So does a Gemini
+        // number the last refresh couldn't confirm (the tooltip says why and how old it is).
+        let colorize = settings.colorizeMenuBar && fraction != nil && !isShowingUnconfirmedGemini
 
         if style == .percentOnly {
             if renderedIconKey != nil {
@@ -114,6 +115,13 @@ final class StatusItemController: NSObject {
         let label = accessibilityLabel(fraction: fraction, severity: severity)
         button.setAccessibilityLabel(label)
         button.toolTip = toolTip(fallback: label)
+    }
+
+    /// True when the menu bar number comes from the Gemini app (the same choice as
+    /// `UsageStore.menuBarFraction`) and its last refresh failed, so the number may be out of date.
+    private var isShowingUnconfirmedGemini: Bool {
+        settings.geminiAppEnabled && settings.menuBarMetric != .antigravity
+            && store.gemini != nil && store.geminiError != nil
     }
 
     // MARK: - Setup
@@ -249,6 +257,9 @@ final class StatusItemController: NSObject {
         var label = fraction == nil
             ? "Gemini usage unavailable"
             : "Gemini usage" + MenuBarIconRenderer.title(fraction: fraction, style: .iconAndPercent)
+        if fraction != nil && isShowingUnconfirmedGemini {
+            label += ", may be out of date"
+        }
         if severity > .operational {
             label += ", Google status: \(severity.label)"
         }
@@ -256,19 +267,41 @@ final class StatusItemController: NSObject {
     }
 
     private func toolTip(fallback: String) -> String {
+        let now = Date()
         var lines: [String] = []
-        if let gemini = store.gemini {
-            let parts = [("5-hour", gemini.fiveHour), ("weekly", gemini.weekly)].compactMap { name, window -> String? in
-                guard let percent = window?.usedPercent else { return nil }
-                return "\(name) \(percent)%"
+        if settings.geminiAppEnabled {
+            let error = store.geminiError.map {
+                GeminiErrorText.message(for: $0, source: settings.credentialSource, accountIndex: settings.accountIndex)
             }
-            if !parts.isEmpty {
-                lines.append("Gemini app: " + parts.joined(separator: " · "))
+            if let gemini = store.gemini {
+                let parts = [("5-hour", gemini.fiveHour), ("weekly", gemini.weekly)].compactMap { name, window -> String? in
+                    guard let window else { return nil }
+                    // Numbers from before a reset that has since happened don't count any more.
+                    if window.isAwaitingDataAfterReset(now: now) { return "\(name) reset" }
+                    guard let percent = window.usedPercent else { return nil }
+                    return "\(name) \(percent)%"
+                }
+                if !parts.isEmpty {
+                    var line = "Gemini app: " + parts.joined(separator: " · ")
+                    if error != nil {
+                        line += " (as of \(RelativeTime.timestamp(gemini.fetchedAt, now: now)))"
+                    }
+                    lines.append(line)
+                }
+                if let error {
+                    lines.append((parts.isEmpty ? "Gemini app: " : "Couldn't refresh: ") + error)
+                }
+            } else if let error {
+                lines.append("Gemini app: " + error)
             }
         }
-        if let antigravity = store.antigravity, settings.antigravityEnabled {
+        // Only while agy is found: numbers kept from before it went missing can't be refreshed.
+        if let antigravity = store.antigravity, settings.antigravityEnabled, store.antigravityAvailable {
             let parts = antigravity.groups.compactMap { group -> String? in
-                let used = group.windows.compactMap(\.usedFraction).max()
+                let used = group.windows
+                    .filter { !$0.isAwaitingDataAfterReset(now: now) }
+                    .compactMap(\.usedFraction)
+                    .max()
                 return used.map { "\(group.shortName) \(Int(($0 * 100).rounded()))%" }
             }
             if !parts.isEmpty {

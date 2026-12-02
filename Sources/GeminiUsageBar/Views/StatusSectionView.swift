@@ -28,7 +28,7 @@ struct StatusSectionView: View {
                         .foregroundStyle(hasIncidents ? Color.primary : Color.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                     if let contextLine {
-                        Text(contextLine)
+                        contextText(contextLine)
                             .font(.system(size: 10))
                             .foregroundStyle(Color.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
@@ -90,6 +90,20 @@ struct StatusSectionView: View {
         let names = trackedServices.map(\.name)
         let shown = names.prefix(3).joined(separator: ", ")
         return "Tracks \(shown)" + (names.count > 3 ? " +\(names.count - 3)" : "") + " · \(checked)"
+    }
+
+    /// A check that failed while earlier results stay on screen: a feed that didn't load
+    /// ("Couldn't check Vertex Gemini API.") or the whole poll.
+    private var failedCheckNote: String? {
+        guard status != nil, !trackedServices.isEmpty, let statusError, !statusError.isEmpty else { return nil }
+        return statusError
+    }
+
+    /// The context line, with the failed-check note in orange (without it the headline above
+    /// would claim more than was checked).
+    private func contextText(_ line: String) -> Text {
+        guard let note = failedCheckNote else { return Text(verbatim: line) }
+        return Text("\(Text(verbatim: line)) · \(Text(verbatim: note).foregroundStyle(Color.orange))")
     }
 
     // MARK: Incidents

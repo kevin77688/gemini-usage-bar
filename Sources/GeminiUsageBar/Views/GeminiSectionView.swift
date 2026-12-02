@@ -80,7 +80,7 @@ struct GeminiSectionView: View {
     }
 
     private func errorLine(for error: UsageError) -> some View {
-        let message = error.errorDescription ?? "Couldn't read Gemini usage."
+        let message = GeminiErrorText.message(for: error, source: settings.credentialSource, accountIndex: settings.accountIndex)
         guard error.isAuthProblem else {
             return ErrorLine(message: message)
         }
@@ -88,10 +88,28 @@ struct GeminiSectionView: View {
         case .webLogin, .none:
             return ErrorLine(message: message, buttonTitle: "Sign in again", action: actions.signInWithGoogle)
         case .manual:
-            return ErrorLine(message: message, buttonTitle: "Sign in again", action: actions.openCookieEntry)
+            // A pasted cookie never renews itself: signing in again in the browser doesn't help,
+            // pasting the new cookie does.
+            if case .signedOut = error {
+                return ErrorLine(message: message, buttonTitle: "Paste New Cookie…", action: actions.openCookieEntry)
+            }
+            return ErrorLine(message: message, buttonTitle: "Paste Cookie…", action: actions.openCookieEntry)
         case .browser:
             // Cookies are re-read from the browser on every refresh: sign in there, then retry.
             return ErrorLine(message: message, buttonTitle: "Retry", action: actions.refreshNow)
         }
+    }
+}
+
+/// What the popover and the menu bar tooltip say about a Gemini error.
+enum GeminiErrorText {
+    static func message(for error: UsageError, source: AppSettings.CredentialSource, accountIndex: Int) -> String {
+        if source == .manual, case .signedOut = error {
+            // The core's generic "sign in again" doesn't fit a pasted cookie.
+            return accountIndex == 0
+                ? "Google rejected the pasted cookie (it expired or was signed out). Paste a fresh one."
+                : "Google rejected the pasted cookie (it expired, or account \(accountIndex) isn't signed in with it). Paste a fresh one."
+        }
+        return error.errorDescription ?? "Couldn't read Gemini usage."
     }
 }

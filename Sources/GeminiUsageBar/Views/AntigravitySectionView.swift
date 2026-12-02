@@ -9,6 +9,8 @@ struct AntigravitySectionView: View {
     let resetStyle: ResetTimeStyle
     let showPace: Bool
     let now: Date
+    /// The agy path in Settings is set (rather than auto-detected).
+    var hasCustomPath = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -21,7 +23,9 @@ struct AntigravitySectionView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     ErrorLine(message: error.errorDescription ?? "Couldn't read Antigravity quotas.")
                     if case .toolMissing = error {
-                        Text("Install Antigravity, or set the agy path in Settings → Sources.")
+                        Text(hasCustomPath
+                             ? "Check the agy path in Settings → Sources, or clear it to auto-detect."
+                             : "Install Antigravity, or set the agy path in Settings → Sources.")
                             .font(.system(size: 10))
                             .foregroundStyle(Color.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)

@@ -15,10 +15,15 @@ enum CommandLineInterface {
     @MainActor
     static func runIfRequested(arguments: [String]) -> Int32? {
         let args = Array(arguments.dropFirst())
-        // Anything else (e.g. Finder's `-psn_…`, `-NSDocumentRevisionsDebugMode YES`) launches the app.
+        // Single-dash arguments (Finder's `-psn_…`, `-NSDocumentRevisionsDebugMode YES`,
+        // `-AppleLanguages …`) launch the app; every "--" argument has to be one of ours.
         if args.contains("--help") || args.contains("-h") {
             print(helpText)
             return ExitCode.success
+        }
+        if let unknown = args.first(where: { $0.hasPrefix("--") && !knownOptions.contains(optionName($0)) }) {
+            printError("Unknown option \(optionName(unknown)). Run --help for usage.")
+            return ExitCode.usage
         }
         if args.contains("--version") {
             print("GeminiUsageBar \(AppInfo.version) (\(AppInfo.build))")
@@ -36,7 +41,35 @@ enum CommandLineInterface {
         if args.contains("--list-browsers") {
             return listBrowsers()
         }
+        // Every action has returned by now, so a "--" argument left over is a modifier without its
+        // action (`--state incident` alone) or a malformed action (`--version=1`). Exit instead of
+        // starting the menu bar app, which a script would wait on forever.
+        if let stray = args.first(where: { $0.hasPrefix("--") }) {
+            let name = optionName(stray)
+            if let actions = modifierActions[name] {
+                printError("\(name) only works with \(actions). Run --help for usage.")
+            } else {
+                printError("Unexpected argument \(stray). Run --help for usage.")
+            }
+            return ExitCode.usage
+        }
         return nil
+    }
+
+    /// Every "--" option the CLI understands (also in the `--flag=value` form).
+    private static let knownOptions = Set([
+        "--help", "--version", "--render-preview", "--render-icons", "--diagnose", "--list-browsers",
+    ]).union(modifierActions.keys)
+
+    /// Options that only modify an action, with the actions they belong to.
+    private static let modifierActions: [String: String] = [
+        "--state": "--render-preview",
+        "--dark": "--render-preview or --render-icons",
+    ]
+
+    /// "--state" for "--state=error".
+    private static func optionName(_ argument: String) -> String {
+        String(argument.prefix { $0 != "=" })
     }
 
     enum ExitCode {
@@ -120,7 +153,7 @@ enum CommandLineInterface {
             printError("--render-preview needs an output path, e.g. --render-preview /tmp/popover.png")
             return ExitCode.usage
         }
-        var state = PreviewData.State.data
+        let state: PreviewData.State
         if hasFlag("--state", in: args) {
             guard let raw = value(of: "--state", in: args), let parsed = PreviewData.State(rawValue: raw.lowercased()) else {
                 let states = PreviewData.State.allCases.map(\.rawValue).joined(separator: "|")
@@ -128,7 +161,12 @@ enum CommandLineInterface {
                 return ExitCode.usage
             }
             state = parsed
+        } else {
+            state = .data
         }
+        // However the render ends, remove the state's preview defaults suite (and its plist in
+        // ~/Library/Preferences), which earlier builds left behind.
+        defer { PreviewData.removeSuite(for: state) }
         let dark = args.contains("--dark")
 
         // SwiftUI/AppKit drawing needs an NSApplication; .accessory keeps it out of the Dock.
@@ -354,7 +392,8 @@ private struct Diagnostics {
     let settings: AppSettings
 
     private enum Outcome {
-        case ok, failed, skipped
+        /// `partial`: some of the check worked (e.g. one status feed didn't load); counts as a failure.
+        case ok, partial, failed, skipped
     }
 
     private let isoFormatter: ISO8601DateFormatter = {
@@ -388,13 +427,15 @@ private struct Diagnostics {
         let summary = results.map { name, outcome -> String in
             switch outcome {
             case .ok: return "\(name) ok"
+            case .partial: return "\(name) PARTIAL"
             case .failed: return "\(name) FAILED"
             case .skipped: return "\(name) skipped"
             }
         }
         print("")
         print("Summary: " + summary.joined(separator: " · "))
-        return results.contains { $0.1 == .failed } ? CommandLineInterface.ExitCode.failure : CommandLineInterface.ExitCode.success
+        let failed = results.contains { $0.1 == .failed || $0.1 == .partial }
+        return failed ? CommandLineInterface.ExitCode.failure : CommandLineInterface.ExitCode.success
     }
 
     // MARK: Output helpers
@@ -532,7 +573,9 @@ private struct Diagnostics {
         } catch {
             line("Result", "FAILED after \(seconds(since: started)) — \(describe(error))")
             if (error as? UsageError)?.isAuthProblem == true {
-                line("", "Sign in again (or re-paste the cookie) in the app.")
+                line("", settings.credentialSource == .manual
+                     ? "Google rejected the pasted cookie: paste a fresh one in the app."
+                     : "Sign in again (or re-paste the cookie) in the app.")
             }
             return .failed
         }
@@ -614,11 +657,20 @@ private struct Diagnostics {
         let started = Date()
         do {
             let snapshot = try await GoogleStatusClient().fetch(services: services)
-            line("Result", "OK in \(seconds(since: started))")
-            line("Overall", snapshot.overall.label)
+            // A feed that fails while the other loads still gives a snapshot, without its services.
+            let checked = Set(snapshot.checkedServiceIDs)
+            let unchecked = services.filter { !checked.contains($0.id) }
+            if unchecked.isEmpty {
+                line("Result", "OK in \(seconds(since: started))")
+            } else {
+                let failedFeeds = feeds.filter { feed in unchecked.contains { $0.feed == feed } }
+                line("Result", "PARTIAL after \(seconds(since: started)) — couldn't load \(failedFeeds.map(\.incidentsURL.absoluteString).joined(separator: ", "))")
+                line("Not checked", unchecked.map(\.name).joined(separator: ", "))
+            }
+            line("Overall", snapshot.overall.label + (unchecked.isEmpty ? "" : " (checked services only)"))
             line("Headline", snapshot.headline)
             if snapshot.incidents.isEmpty {
-                line("Active incidents", "none")
+                line("Active incidents", "none" + (unchecked.isEmpty ? "" : " on the checked services"))
             }
             for incident in snapshot.incidents {
                 let services = incident.serviceNames.isEmpty ? "" : incident.serviceNames.joined(separator: ", ") + ": "
@@ -631,7 +683,7 @@ private struct Diagnostics {
                     line("", details.joined(separator: " · "))
                 }
             }
-            return .ok
+            return unchecked.isEmpty ? .ok : .partial
         } catch {
             line("Result", "FAILED after \(seconds(since: started)) — \(describe(error))")
             return .failed
