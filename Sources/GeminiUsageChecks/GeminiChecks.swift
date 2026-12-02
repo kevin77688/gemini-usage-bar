@@ -581,14 +581,72 @@ private extension GeminiChecks {
             }
             t.expect(!GeminiSignInFlow.allowsMainFrameNavigation(to: nil), "no URL: cancelled")
 
-            // window.open / target=_blank: only https pages asked for by the main frame load in place.
-            t.expect(GeminiSignInFlow.loadsNewWindowRequest(to: url("https://support.google.com/accounts"), fromMainFrame: true))
-            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("https://support.google.com/accounts"), fromMainFrame: false), "subframe")
-            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("data:text/html,fake"), fromMainFrame: true), "data:")
-            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("data:text/html,fake"), fromMainFrame: false), "data: from a subframe")
-            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("http://example.com/"), fromMainFrame: true), "http:")
-            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("about:blank"), fromMainFrame: true), "about:blank has nothing to load")
-            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: nil, fromMainFrame: true), "no URL")
+            // window.open / target=_blank from the main frame: any https page loads in place.
+            let main = GeminiSignInFlow.NewWindowSource.mainFrame
+            t.expect(GeminiSignInFlow.loadsNewWindowRequest(to: url("https://support.google.com/accounts"), from: main))
+            t.expect(GeminiSignInFlow.loadsNewWindowRequest(to: url("https://login.microsoftonline.com/common"), from: main), "any https host")
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("data:text/html,fake"), from: main), "data:")
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("http://example.com/"), from: main), "http:")
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("javascript:alert(1)"), from: main), "javascript:")
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("about:blank"), from: main), "about:blank has nothing to load")
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: nil, from: main), "no URL")
+        }
+
+        t.suite("Sign-in window: new windows from subframes") {
+            // Google's account menu (an ogs.google.com frame) may open Google pages ("Add another
+            // account", "Manage your Google Account").
+            let accountMenu = GeminiSignInFlow.NewWindowSource.subframe(scheme: "https", host: "ogs.google.com")
+            for text in [
+                "https://accounts.google.com/AddSession?continue=https%3A%2F%2Fgemini.google.com%2F",
+                "https://myaccount.google.com/",
+                "https://support.google.com/accounts",
+                "https://google.com/",
+                "https://www.google.com/search?q=x",
+                "HTTPS://ACCOUNTS.Google.COM/SignOutOptions",
+            ] {
+                t.expect(GeminiSignInFlow.loadsNewWindowRequest(to: url(text), from: accountMenu), "Google page: \(text)")
+            }
+            t.expect(GeminiSignInFlow.loadsNewWindowRequest(
+                to: url("https://accounts.google.com/"),
+                from: .subframe(scheme: "HTTPS", host: "Accounts.Google.com")
+            ), "origin compared case-insensitively")
+            // Every other host or scheme from a Google frame is refused.
+            for text in [
+                "https://example.com/",
+                "https://evilgoogle.com/",
+                "https://google.com.evil.example/",
+                "https://accounts.google.com.evil.example/",
+                "https://google.com@evil.example/",
+                "https://googleusercontent.com/",
+                "https://www.google.co.uk/",
+                "https://accounts.google.com./",
+                "https://xn--ggle-0nda.com/",
+                "https://127.0.0.1/",
+                "https://[::1]/",
+                "http://accounts.google.com/",
+                "data:text/html,fake",
+                "javascript:alert(1)",
+                "about:blank",
+                "file:///etc/hosts",
+            ] {
+                let target = URL(string: text) ?? url("data:,")
+                t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: target, from: accountMenu), "refused: \(text)")
+            }
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: nil, from: accountMenu), "no URL")
+            // A frame that is not Google's own (an embed, a generated preview, a sandboxed frame,
+            // an unknown source) cannot open even a Google page.
+            for source in [
+                GeminiSignInFlow.NewWindowSource.subframe(scheme: "https", host: "example.com"),
+                .subframe(scheme: "https", host: "gemini.usercontent.goog"),
+                .subframe(scheme: "https", host: "evilgoogle.com"),
+                .subframe(scheme: "https", host: "google.com.evil.example"),
+                .subframe(scheme: "http", host: "ogs.google.com"),
+                .subframe(scheme: "", host: ""),
+                .subframe(scheme: nil, host: nil),
+                .subframe(scheme: "https", host: nil),
+            ] {
+                t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("https://accounts.google.com/"), from: source), "source refused: \(source)")
+            }
         }
     }
 }

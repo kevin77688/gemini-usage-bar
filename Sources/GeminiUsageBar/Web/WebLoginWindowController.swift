@@ -11,12 +11,16 @@ import WebKit
 /// the page itself does not look signed out; when a session existed before the window opened, a
 /// navigation must also have gone through accounts.google.com (`GeminiSignInFlow` has the rules,
 /// including the one-time add-account offer when Google shows another account). Then the window
-/// closes and `onFinish(true)` is called. Closing the window before that calls `onFinish(false)`.
-/// `onFinish` is called exactly once, on the next main-actor turn (never from inside
-/// `NSWindow.close`, so the owner may release this controller in the callback).
+/// closes and `onFinish(true)` is called. On a page of account n judged "already signed in" (the
+/// window opened on an existing session and nothing went through Google's sign-in yet) the hint bar
+/// offers "Use This Account": it closes the window and reports `true` if the store still holds a
+/// Google session. Closing the window otherwise calls `onFinish(false)`. `onFinish` is called
+/// exactly once, on a later main-actor turn (never from inside `NSWindow.close`, so the owner may
+/// release this controller in the callback).
 ///
 /// Only https (and about:) pages may replace the main frame; `target=_blank` / `window.open` load in
-/// the same view only when the main frame asked for an https page.
+/// the same view when the main frame asked for an https page, or Google's own subframe for a Google
+/// page (`GeminiSignInFlow.loadsNewWindowRequest`).
 @MainActor
 final class WebLoginWindowController: NSObject {
     private enum PageState: String {
@@ -73,6 +77,7 @@ final class WebLoginWindowController: NSObject {
     private let hintBar = NSStackView()
     private let hintIcon = NSImageView()
     private let hintLabel = NSTextField(wrappingLabelWithString: "")
+    private let useAccountButton = NSButton()
     private var observations: [NSKeyValueObservation] = []
 
     private var finished = false
@@ -85,6 +90,9 @@ final class WebLoginWindowController: NSObject {
     /// The page the last verdict was about. Checking it again (a failed load falls back to it, or an
     /// extra check runs) must not count as Google showing that account a second time.
     private var lastJudgedPage: JudgedPage?
+    /// The page whose verdict was `.alreadySignedIn`: while it is still on screen the user may keep
+    /// that session. Any other verdict clears it.
+    private var alreadySignedInPage: JudgedPage?
     private var probeContinuation: CheckedContinuation<PageState, Never>?
     private var probeTimeout: Task<Void, Never>?
     private var probeGeneration = 0
@@ -231,12 +239,25 @@ final class WebLoginWindowController: NSObject {
         hintLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         hintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        useAccountButton.title = "Use This Account"
+        useAccountButton.bezelStyle = .push
+        useAccountButton.controlSize = .small
+        useAccountButton.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        useAccountButton.toolTip = "Keep the Google account that is signed in here and close this window"
+        useAccountButton.target = self
+        useAccountButton.action = #selector(useSignedInAccount)
+        useAccountButton.setContentHuggingPriority(.required, for: .horizontal)
+        useAccountButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        useAccountButton.isHidden = true
+
         hintBar.orientation = .horizontal
         hintBar.alignment = .centerY
         hintBar.spacing = 6
         hintBar.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 6, right: 10)
+        hintBar.detachesHiddenViews = true
         hintBar.addArrangedSubview(hintIcon)
         hintBar.addArrangedSubview(hintLabel)
+        hintBar.addArrangedSubview(useAccountButton)
         hintBar.isHidden = true
     }
 
@@ -288,6 +309,30 @@ final class WebLoginWindowController: NSObject {
         } else {
             spinner.stopAnimation(nil)
         }
+        let offersAccount = isShowingAlreadySignedInPage
+        if useAccountButton.isHidden == offersAccount {
+            useAccountButton.isHidden = !offersAccount
+            if offersAccount {
+                showHint(alreadySignedInHint)
+            } else if hintLabel.stringValue == alreadySignedInHint {
+                // Left that page (e.g. signing out in Google's menu): "use it" no longer applies.
+                hintBar.isHidden = true
+            }
+            updateHintLayoutWidth()
+        }
+    }
+
+    /// The page judged "already signed in" is still on screen: same document, same address, and no
+    /// navigation under way (a sign-out link, or Google's sign-in, would replace it).
+    private var isShowingAlreadySignedInPage: Bool {
+        guard !finished, let page = alreadySignedInPage, !webView.isLoading else { return false }
+        return page.commit == commitSerial && webView.url == page.url
+    }
+
+    /// Switching accounts in Google's menu only opens another account index (which then gets the
+    /// add-account offer), so this does not suggest it.
+    private var alreadySignedInHint: String {
+        "Account \(accountIndex) is already signed in. Use it, or sign out of Google on this page and sign in with the account you want."
     }
 
     /// Shows `text` on the hint line under the bar (it stays until replaced).
@@ -314,7 +359,8 @@ final class WebLoginWindowController: NSObject {
     private func updateHintLayoutWidth() {
         let insets = hintBar.edgeInsets.left + hintBar.edgeInsets.right
         let icon = hintIcon.intrinsicContentSize.width + hintBar.spacing
-        let width = window.contentLayoutRect.width - insets - icon
+        let button = useAccountButton.isHidden ? 0 : useAccountButton.intrinsicContentSize.width + hintBar.spacing
+        let width = window.contentLayoutRect.width - insets - icon - button
         hintLabel.preferredMaxLayoutWidth = max(120, width.rounded(.down))
     }
 
@@ -332,10 +378,22 @@ final class WebLoginWindowController: NSObject {
         }
     }
 
+    @objc private func useSignedInAccount() {
+        guard isShowingAlreadySignedInPage else {
+            // The page moved on since the verdict: there is nothing to keep any more.
+            updateChrome()
+            return
+        }
+        finish(success: true, closeWindow: true, confirmSession: true)
+    }
+
     // MARK: - Completion
 
-    /// - Parameter closeWindow: false when AppKit is already closing the window (`windowWillClose`).
-    private func finish(success: Bool, closeWindow: Bool) {
+    /// - Parameters:
+    ///   - closeWindow: false when AppKit is already closing the window (`windowWillClose`).
+    ///   - confirmSession: success stands only if the store still holds a Google session (the
+    ///     "already signed in" verdict it rests on may be old).
+    private func finish(success: Bool, closeWindow: Bool, confirmSession: Bool = false) {
         guard !finished else { return }
         finished = true
 
@@ -350,10 +408,15 @@ final class WebLoginWindowController: NSObject {
             window.close()
         }
 
-        // Deliver on the next turn: the owner releases this controller (and its window) in the
+        // Deliver on a later turn: the owner releases this controller (and its window) in the
         // callback, which must not happen while AppKit is still inside -[NSWindow close].
         let onFinish = self.onFinish
+        let dataStore = self.dataStore
         Task { @MainActor in
+            var success = success
+            if success && confirmSession {
+                success = WebSessionManager.hasGoogleSession(in: await dataStore.httpCookieStore.allCookies())
+            }
             withExtendedLifetime(self) {
                 onFinish(success)
             }
@@ -375,7 +438,7 @@ final class WebLoginWindowController: NSObject {
                 self.recheckRequested = false
                 if let page = await self.signedInGeminiPage(), page != self.lastJudgedPage {
                     self.lastJudgedPage = page
-                    self.handle(self.flow.verdict(forSignedInPage: page.url))
+                    self.handle(self.flow.verdict(forSignedInPage: page.url), on: page)
                 }
             } while self.recheckRequested && !self.finished
             self.isCheckingSession = false
@@ -406,13 +469,19 @@ final class WebLoginWindowController: NSObject {
         url.scheme?.lowercased() == "https" && url.host?.lowercased() == geminiHost
     }
 
-    private func handle(_ verdict: GeminiSignInFlow.Verdict) {
+    private func handle(_ verdict: GeminiSignInFlow.Verdict, on page: JudgedPage) {
         guard !finished else { return }
+        if case .alreadySignedIn = verdict {
+            alreadySignedInPage = page
+        } else {
+            alreadySignedInPage = nil
+        }
+        defer { updateChrome() }
         switch verdict {
         case .signedIn:
             finish(success: true, closeWindow: true)
         case .alreadySignedIn:
-            showHint("Already signed in as account \(accountIndex) — sign in again or switch accounts here, or close this window.")
+            showHint(alreadySignedInHint)
         case .offerAddAccount(let opened, let addAccountURL):
             showHint("Google opened account \(opened) — sign in to the account to use as account \(accountIndex).")
             // A pending re-check would be about the page this load replaces.
@@ -533,9 +602,10 @@ extension WebLoginWindowController: WKNavigationDelegate {
 // MARK: - WKUIDelegate
 
 extension WebLoginWindowController: WKUIDelegate {
-    /// There is only one window: a `target=_blank` link or `window.open` loads in the same view, and
-    /// only when the main frame asked for an https page (a subframe — e.g. a third-party embed —
-    /// cannot replace the sign-in page this way).
+    /// There is only one window: a `target=_blank` link or `window.open` loads in the same view when
+    /// the main frame asked for an https page, or Google's own subframe (the account menu) for a
+    /// Google page; a third-party or user-content frame cannot replace the sign-in page this way.
+    /// Only user-initiated requests get here (`javaScriptCanOpenWindowsAutomatically` is off).
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
@@ -543,8 +613,15 @@ extension WebLoginWindowController: WKUIDelegate {
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         // `sourceFrame` is declared non-null but can be nil; read it through an Optional.
-        let fromMainFrame = (navigationAction.sourceFrame as WKFrameInfo?)?.isMainFrame == true
-        if GeminiSignInFlow.loadsNewWindowRequest(to: navigationAction.request.url, fromMainFrame: fromMainFrame) {
+        let source: GeminiSignInFlow.NewWindowSource
+        if let frame = navigationAction.sourceFrame as WKFrameInfo? {
+            source = frame.isMainFrame
+                ? .mainFrame
+                : .subframe(scheme: frame.securityOrigin.protocol, host: frame.securityOrigin.host)
+        } else {
+            source = .subframe(scheme: nil, host: nil)
+        }
+        if GeminiSignInFlow.loadsNewWindowRequest(to: navigationAction.request.url, from: source) {
             webView.load(navigationAction.request)
         }
         return nil

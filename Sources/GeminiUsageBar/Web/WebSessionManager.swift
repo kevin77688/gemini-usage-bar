@@ -18,6 +18,9 @@ final class WebSessionManager: NSObject, ObservableObject {
     /// True when the WebKit store holds Google session cookies (SID / __Secure-1PSID).
     @Published private(set) var hasSession = false
     @Published private(set) var isLoginWindowOpen = false
+    /// True while `signOut` wipes the store. `hasSession` is already false then, no cookie header is
+    /// handed out, and a sign-in window opens only once the wipe is done.
+    @Published private(set) var isSigningOut = false
 
     /// Safari-style UA (version read from /Applications/Safari.app) so Google treats the
     /// embedded view as Safari rather than refusing an "embedded browser".
@@ -42,6 +45,9 @@ final class WebSessionManager: NSObject, ObservableObject {
     private var loginHandlers: [Int: [(Bool) -> Void]] = [:]
     private var lastLoginWindowID = 0
     private var sessionRefreshTask: Task<Bool, Never>?
+    private var signOutTask: Task<Void, Never>?
+    /// Bumped when a sign-out starts: a store read that spans it may predate the wipe.
+    private var signOutGeneration = 0
 
     private struct LoginWindow {
         let id: Int
@@ -55,9 +61,23 @@ final class WebSessionManager: NSObject, ObservableObject {
     /// Opens a window with a WKWebView at gemini.google.com/u/<n>/usage. When a signed-in page of
     /// account n is reached, closes itself and calls `onFinish(true)`; closing the window early calls
     /// `onFinish(false)`. If a session already exists, success also needs a pass through Google's
-    /// sign-in (see `WebLoginWindowController`). A window already open for another account is
-    /// cancelled (its callers get `false`) and replaced.
+    /// sign-in, or the user keeping the signed-in account n ("Use This Account"; see
+    /// `WebLoginWindowController`). A window already open for another account is cancelled (its
+    /// callers get `false`) and replaced. During a sign-out the window opens once the wipe is done.
     func presentLogin(accountIndex: Int, onFinish: @escaping (Bool) -> Void) {
+        if let signOutTask {
+            // Opened now, the window would show (and could finish on) the session being wiped, and
+            // the wipe would then remove the new sign-in.
+            Task { [weak self] in
+                await signOutTask.value
+                guard let self else {
+                    onFinish(false)
+                    return
+                }
+                self.presentLogin(accountIndex: accountIndex, onFinish: onFinish)
+            }
+            return
+        }
         let accountIndex = max(0, accountIndex)
         if let open = loginWindow {
             if open.controller.accountIndex == accountIndex {
@@ -84,9 +104,14 @@ final class WebSessionManager: NSObject, ObservableObject {
         controller.show()
     }
 
-    /// Cookie header for `url` built from the WebKit store (nil when there is no session).
+    /// Cookie header for `url` built from the WebKit store (nil when there is no session, and while
+    /// signing out).
     func cookieHeader(for url: URL) async -> String? {
+        // A refresh must not pick up (and show, save, notify about) the session being wiped.
+        guard !isSigningOut else { return nil }
+        let generation = signOutGeneration
         let cookies = await dataStore.httpCookieStore.allCookies()
+        guard generation == signOutGeneration else { return nil }
         let signedIn = Self.hasGoogleSession(in: cookies)
         updateHasSession(signedIn)
         guard signedIn else { return nil }
@@ -97,6 +122,8 @@ final class WebSessionManager: NSObject, ObservableObject {
     /// Loads the usage page in a hidden WKWebView so Google can rotate short-lived session cookies.
     /// Returns true when the page loaded signed-in.
     func refreshSession(accountIndex: Int) async -> Bool {
+        // Its page load would write the session being wiped back into the store.
+        guard !isSigningOut else { return false }
         if let running = sessionRefreshTask {
             return await running.value
         }
@@ -119,18 +146,48 @@ final class WebSessionManager: NSObject, ObservableObject {
 
     /// Re-reads the WebKit store and updates `hasSession`.
     func reloadSessionState() async {
+        let generation = signOutGeneration
         let cookies = await dataStore.httpCookieStore.allCookies()
+        // A read that overlapped a sign-out may predate the wipe (the sign-out re-reads when done).
+        guard generation == signOutGeneration else { return }
         updateHasSession(Self.hasGoogleSession(in: cookies))
     }
 
     /// Removes all website data (cookies, storage, caches) from the app's WebKit store: Google's, and
     /// that of every other site visited in the sign-in window, such as a Workspace identity
-    /// provider whose session would otherwise sign the user straight back in.
+    /// provider whose session would otherwise sign the user straight back in. A second call while
+    /// one runs waits for it.
     func signOut() async {
+        if let running = signOutTask {
+            await running.value
+            return
+        }
+        // Before any await: the wipe can take a while (it waits for a hidden refresh), and meanwhile
+        // "Sign in with Google" must neither adopt the old session (`hasSession`) nor read it
+        // (`cookieHeader`), and a new sign-in must not start only to be wiped (`presentLogin`).
+        signOutGeneration &+= 1
+        isSigningOut = true
+        updateHasSession(false)
         // A sign-in window that is still open would immediately recreate the session.
         cancelLoginWindow()
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.removeAllWebsiteData()
+            // Cleared inside the task, so whoever awaits it sees the sign-out as over.
+            self.isSigningOut = false
+            self.signOutTask = nil
+            await self.reloadSessionState()
+        }
+        signOutTask = task
+        await task.value
+    }
+
+    // MARK: - Private
+
+    private func removeAllWebsiteData() async {
         // A hidden session refresh ignores cancellation and could write cookies back after the
-        // wipe: let it finish first.
+        // wipe: let it finish first (no new one starts while signing out).
         while let running = sessionRefreshTask {
             _ = await running.value
         }
@@ -142,10 +199,7 @@ final class WebSessionManager: NSObject, ObservableObject {
         for cookie in await cookieStore.allCookies() {
             await cookieStore.deleteCookie(cookie)
         }
-        await reloadSessionState()
     }
-
-    // MARK: - Private
 
     /// Closes the open sign-in window, if any; its callers hear `false` on the next turn. It is
     /// detached right away, so a new `presentLogin` opens a fresh window.
@@ -178,6 +232,8 @@ final class WebSessionManager: NSObject, ObservableObject {
     }
 
     private func updateHasSession(_ value: Bool) {
+        // Nothing brings back the session a running sign-out is wiping.
+        let value = value && !isSigningOut
         if hasSession != value {
             hasSession = value
         }

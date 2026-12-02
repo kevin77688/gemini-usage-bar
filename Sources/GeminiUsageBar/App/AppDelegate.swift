@@ -78,6 +78,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) -> AppActions {
         AppActions(
             signInWithGoogle: { [weak self] in
+                // `hasSession` is false from the moment a sign-out starts, so this never adopts the
+                // session being wiped; `presentLogin` then opens the window once the wipe is done.
                 if webSession.hasSession, settings.credentialSource != .webLogin {
                     // A session already exists (e.g. the first sign-in window was closed after Google
                     // signed in). A window opened on an existing session waits for a fresh sign-in,
@@ -89,6 +91,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.activate()
                 webSession.presentLogin(accountIndex: settings.accountIndex) { success in
                     store.didFinishWebLogin(success: success)
+                    if !success, settings.credentialSource == .webLogin {
+                        // Closed without finishing ("Sign In Again…" on the already-signed-in page,
+                        // or on a passkey prompt after signing in): the window's page load may have
+                        // left a working, freshly rotated session, so re-check now rather than keep
+                        // the error up until the next timer refresh (a plain refresh: its session
+                        // fingerprint still notices if another account signed in meanwhile).
+                        Task { await store.refreshGemini() }
+                    }
                 }
             },
             openCookieEntry: { [weak self] in

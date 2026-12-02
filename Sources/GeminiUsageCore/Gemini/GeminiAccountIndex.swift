@@ -106,9 +106,39 @@ public struct GeminiSignInFlow: Equatable, Sendable {
         }
     }
 
-    /// `target=_blank` / `window.open` requests: loaded in the window's only view, and only when the
-    /// main frame asked for an https page (never a subframe, never another scheme).
-    public static func loadsNewWindowRequest(to url: URL?, fromMainFrame: Bool) -> Bool {
-        fromMainFrame && url?.scheme?.lowercased() == "https"
+    /// Where a `target=_blank` / `window.open` request came from.
+    public enum NewWindowSource: Equatable, Sendable {
+        case mainFrame
+        /// A subframe whose security origin is `scheme://host` (nil when unknown; an opaque origin
+        /// has empty parts).
+        case subframe(scheme: String?, host: String?)
+    }
+
+    /// `target=_blank` / `window.open` requests (the window lets only user-initiated ones through):
+    /// loaded in the window's only view when they ask for an https page. The main frame may open
+    /// any https page. A subframe may open only a Google page, and only when it is Google's own
+    /// frame too: Google's account menu is an ogs.google.com frame whose "Add another account" and
+    /// similar items open new windows, while a third-party or user-content frame (an embed, a
+    /// generated preview) must not replace the sign-in page. Every other scheme is refused.
+    public static func loadsNewWindowRequest(to url: URL?, from source: NewWindowSource) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https" else { return false }
+        switch source {
+        case .mainFrame:
+            return true
+        case .subframe(let scheme, let host):
+            return scheme?.lowercased() == "https" && isGoogleHost(host) && isGoogleHost(url.host(percentEncoded: true))
+        }
+    }
+
+    /// google.com or one of its subdomains, written as a plain DNS name: no percent-encoding, IP
+    /// literal, empty label or trailing dot that another URL parser could read differently.
+    static func isGoogleHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased(), !host.isEmpty else { return false }
+        let isPlainName = host.allSatisfy { character in
+            character.isASCII && (character.isLetter || character.isNumber || character == "-" || character == ".")
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard isPlainName, !labels.contains(where: \.isEmpty) else { return false }
+        return host == "google.com" || host.hasSuffix(".google.com")
     }
 }
