@@ -484,108 +484,113 @@ enum CoreLogicChecks {
                 $0 as? UsageError == .toolMissing(AntigravityClient.missingBinaryMessage)
             }
 
-            // The timeout checks below need agy's SIGTERM to land once the fake is running and has
-            // set up its signal handling. But on a busy machine launching a fresh script can take
-            // seconds (exec checks included), and a SIGTERM before the fake's first line proves
-            // nothing either way: that made these checks flaky with a fixed 1 s timeout. So each
-            // fake touches `ready` once it is set up, and a run that never did is repeated with a
-            // longer timeout; a run that did is conclusive. `attempt` gets the timeout to use.
-            typealias FetchRun = (result: Result<AntigravityUsage, Error>, seconds: TimeInterval)
-            func untilReady(_ ready: URL, _ attempt: (TimeInterval) -> FetchRun) -> (run: FetchRun, timeout: TimeInterval)? {
-                for timeout: TimeInterval in [1, 5, 20] {
-                    try? FileManager.default.removeItem(at: ready)
-                    let run = attempt(timeout)
-                    if FileManager.default.fileExists(atPath: ready.path) { return (run, timeout) }
-                    print("  (fake agy not set up within \(Int(timeout)) s, before its SIGTERM; trying a longer timeout)")
+            // Hard timeout: SIGTERM once it expires. Whether or not the fake reached its first line
+            // by then, SIGTERM ends it, so only the timer matters here.
+            let slow = fetch(try fakeAgy("agy-slow", "exec /bin/sleep 30"), timeout: 1)
+            expectFailure(slow.result, "timeout") { toolFailedMessage($0) == "agy timed out" }
+            t.expect(slow.seconds >= 0.9 && slow.seconds < 4, "SIGTERM after the timeout (took \(slow.seconds)s)")
+
+            // The signal checks below need the fake set up (trap set, helper started) before its
+            // SIGTERM, which it shows by touching `ready`. A timeout counts from the spawn, and on a
+            // busy machine starting a script, or a fork in it, can take seconds (or fail for a while
+            // when the machine is out of processes): a timeout could fire first and prove nothing,
+            // which made these checks flaky. So the fetch is cancelled once `ready` exists instead.
+            // Cancellation sends SIGTERM, then SIGKILL, through the runner's `terminate()` like a
+            // timeout does, and the fetch's own timeout is far beyond the wait. Just before that,
+            // the kernel's record of how the process in `pidFile` handles SIGTERM is read. A fake
+            // that ended before it was set up is started again, within `budget` in all.
+            typealias ReadyRun = (result: Result<AntigravityUsage, Error>, pid: pid_t?, term: TermDisposition?, cancelledAt: Date)
+            func cancelOnceReady(_ client: AntigravityClient, ready: URL, pidFile: URL, budget: TimeInterval = 120) -> ReadyRun? {
+                let deadline = Date().addingTimeInterval(budget)
+                while true {
+                    for file in [ready, pidFile] { try? FileManager.default.removeItem(at: file) }
+                    let attempt = blocking(timeout: budget + 30) { () async -> ReadyRun? in
+                        let ended = ResultBox<Void>()
+                        let task = Task {
+                            defer { ended.result = .success(()) }
+                            return try await client.fetchUsage(timeout: budget + 60)
+                        }
+                        while !FileManager.default.fileExists(atPath: ready.path) {
+                            guard ended.result == nil, Date() < deadline else {
+                                task.cancel()
+                                _ = await task.result
+                                return nil
+                            }
+                            try? await Task.sleep(nanoseconds: 20_000_000)
+                        }
+                        let pid = readPID(pidFile)
+                        let term = pid.flatMap { termDisposition(of: $0) }
+                        let cancelledAt = Date()
+                        task.cancel()
+                        return (result: await task.result, pid: pid, term: term, cancelledAt: cancelledAt)
+                    }
+                    if case .success(let run?) = attempt { return run }
+                    guard Date() < deadline else { return nil }
+                    print("  (fake agy ended before it was set up; starting it again)")
                 }
-                return nil
             }
 
-            // Hard timeout: SIGTERM...
-            let slowReady = root.appendingPathComponent("slow.ready")
-            let slowAgy = try fakeAgy("agy-slow", """
-            /bin/sleep 30 &
-            : > "\(slowReady.path)"
-            wait
-            """)
-            if let slow = untilReady(slowReady, { fetch(slowAgy, timeout: $0) }) {
-                let seconds = slow.run.seconds
-                let timeout = slow.timeout
-                expectFailure(slow.run.result, "timeout") { toolFailedMessage($0) == "agy timed out" }
-                t.expect(seconds >= timeout - 0.1 && seconds < timeout + 3,
-                         "SIGTERM after the timeout (took \(seconds)s with a \(Int(timeout)) s timeout)")
-            } else {
-                t.expect(false, "fake agy never started before its SIGTERM, even with a 20 s timeout")
-            }
-
-            // ...sent to agy's whole process group, so helpers it started go too. This process
-            // ignores SIGTERM meanwhile: agy must start with default handlers anyway (a shell can't
-            // trap a signal that was ignored when it started, so the trap file proves it).
+            // SIGTERM goes to agy's whole process group, so helpers it started go too. This process
+            // ignores SIGTERM meanwhile: agy must start with default handlers anyway. A shell can't
+            // trap a signal that was ignored when it started, so a caught SIGTERM proves it.
+            let groupPIDFile = root.appendingPathComponent("helper-agy.pid")
             let helperFile = root.appendingPathComponent("helper.pid")
-            let trappedFile = root.appendingPathComponent("helper.trapped")
             let groupReady = root.appendingPathComponent("helper.ready")
             let groupAgy = try fakeAgy("agy-helper", """
-            trap 'echo TERM > "\(trappedFile.path)"; exit 0' TERM
+            trap 'exit 0' TERM
+            echo $$ > "\(groupPIDFile.path)"
             /bin/sleep 30 &
             echo $! > "\(helperFile.path)"
             : > "\(groupReady.path)"
             wait
             """)
-            let grouped = untilReady(groupReady) { timeout in
-                // An earlier, inconclusive attempt's helper got the SIGTERM too; its files must not
-                // count for this attempt.
-                if let stale = readPID(helperFile), !waitUntilGone(stale, within: 10) { kill(stale, SIGKILL) }
-                for file in [helperFile, trappedFile] { try? FileManager.default.removeItem(at: file) }
-                let previousTERM = signal(SIGTERM, SIG_IGN)
-                defer { signal(SIGTERM, previousTERM) }
-                return fetch(groupAgy, timeout: timeout)
-            }
+            let previousTERM = signal(SIGTERM, SIG_IGN)
+            let grouped = cancelOnceReady(groupAgy, ready: groupReady, pidFile: groupPIDFile)
+            signal(SIGTERM, previousTERM)
             if let grouped {
-                expectFailure(grouped.run.result, "timeout with a helper") { toolFailedMessage($0) == "agy timed out" }
-                t.expect(FileManager.default.fileExists(atPath: trappedFile.path), "agy has default signal handlers, not this process's SIG_IGN")
+                expectFailure(grouped.result, "cancelled once set up") { $0 is CancellationError }
+                t.expect(grouped.term?.caught == true && grouped.term?.ignored == false,
+                         "agy has default signal handlers, not this process's SIG_IGN (SIGTERM \(grouped.term?.description ?? "unknown"))")
+                if let helper = readPID(helperFile) {
+                    let gone = waitUntilGone(helper, within: 10)
+                    t.expect(gone, "helper in agy's process group terminated too")
+                    if !gone { kill(helper, SIGKILL) }
+                } else {
+                    t.expect(false, "helper recorded its pid")
+                }
+                if let pid = grouped.pid {
+                    t.expect(waitUntilGone(pid, within: 10), "agy with a helper ended and was reaped")
+                } else {
+                    t.expect(false, "agy with a helper recorded its pid")
+                }
             } else {
-                t.expect(false, "fake agy never set its trap before its SIGTERM, even with a 20 s timeout")
-            }
-            if let helper = readPID(helperFile) {
-                let gone = waitUntilGone(helper, within: 10)
-                t.expect(gone, "helper in agy's process group terminated too")
-                if !gone { kill(helper, SIGKILL) }
-            } else {
-                t.expect(false, "helper recorded its pid")
+                t.expect(false, "fake agy never got set up (trap set, helper started) within 120 s")
             }
 
-            // ...then SIGKILL when SIGTERM is ignored, well before the hard deadline (the timeout
-            // + 4 s). The fake gives up by itself after ~30 s, so a missing SIGKILL can't leave it
-            // running forever.
+            // SIGKILL ~2 s after SIGTERM when agy ignores SIGTERM. The fake gives up by itself
+            // after 30 s, so a missing SIGKILL can't leave it running forever.
             let stubbornFile = root.appendingPathComponent("stubborn.pid")
             let stubbornReady = root.appendingPathComponent("stubborn.ready")
             let stubbornAgy = try fakeAgy("agy-stubborn", """
             trap '' TERM
             echo $$ > "\(stubbornFile.path)"
             : > "\(stubbornReady.path)"
-            i=0
-            while [ $i -lt 150 ]; do /bin/sleep 0.2; i=$((i+1)); done
+            exec /bin/sleep 30
             """)
-            let stubborn = untilReady(stubbornReady) { timeout in
-                try? FileManager.default.removeItem(at: stubbornFile)
-                return fetch(stubbornAgy, timeout: timeout)
-            }
-            if let stubborn {
-                let seconds = stubborn.run.seconds
-                let timeout = stubborn.timeout
-                expectFailure(stubborn.run.result, "timeout (TERM ignored)") { toolFailedMessage($0) == "agy timed out" }
-                t.expect(seconds >= timeout + 1.5 && seconds < timeout + 3.5,
-                         "SIGKILL ~2 s after SIGTERM (took \(seconds)s with a \(Int(timeout)) s timeout)")
+            if let stubborn = cancelOnceReady(stubbornAgy, ready: stubbornReady, pidFile: stubbornFile) {
+                expectFailure(stubborn.result, "cancelled (SIGTERM ignored)") { $0 is CancellationError }
+                t.expect(stubborn.term?.ignored == true, "the fake ignores SIGTERM (SIGTERM \(stubborn.term?.description ?? "unknown"))")
+                if let pid = stubborn.pid {
+                    let gone = waitUntilGone(pid, within: 15)
+                    let seconds = Date().timeIntervalSince(stubborn.cancelledAt)
+                    t.expect(gone, "stubborn agy was killed and reaped")
+                    t.expect(seconds >= 1.5 && seconds < 6, "SIGKILL ~2 s after SIGTERM (gone \(seconds)s after it)")
+                    if !gone { kill(pid, SIGKILL) }
+                } else {
+                    t.expect(false, "stubborn agy recorded its pid")
+                }
             } else {
-                t.expect(false, "fake agy never ignored SIGTERM before its SIGTERM, even with a 20 s timeout")
-            }
-            if let pid = readPID(stubbornFile) {
-                errno = 0
-                let gone = kill(pid, 0) == -1 && errno == ESRCH
-                t.expect(gone, "stubborn agy was killed and reaped")
-                if !gone { kill(pid, SIGKILL) }
-            } else {
-                t.expect(false, "stubborn agy recorded its pid")
+                t.expect(false, "fake agy never got set up (SIGTERM ignored) within 120 s")
             }
 
             // Task cancellation stops the process promptly.
@@ -1038,6 +1043,24 @@ enum CoreLogicChecks {
         guard let text = try? String(contentsOf: url, encoding: .utf8),
               let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return nil }
         return pid
+    }
+
+    /// How a process handles SIGTERM, as the kernel records it.
+    struct TermDisposition: Sendable, CustomStringConvertible {
+        var caught: Bool
+        var ignored: Bool
+        var description: String { caught ? "caught" : ignored ? "ignored" : "default" }
+    }
+
+    /// `pid`'s SIGTERM handling, read without sending it a signal (macOS `ps` can't show it);
+    /// nil when there is no such process.
+    static func termDisposition(of pid: pid_t) -> TermDisposition? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        let term = sigset_t(1) << (SIGTERM - 1)
+        return TermDisposition(caught: info.kp_proc.p_sigcatch & term != 0, ignored: info.kp_proc.p_sigignore & term != 0)
     }
 
     /// Polls until no process `pid` exists any more.
