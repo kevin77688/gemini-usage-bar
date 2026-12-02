@@ -1,0 +1,138 @@
+# Builds GeminiUsageBar on every push and pull request, runs the checks and packages the app as a
+# drag-to-install disk image (downloadable from the run's "Artifacts").
+#
+# Pushing a tag like v1.2.3 also publishes a GitHub release with the .dmg and its SHA-256:
+#
+#   git tag v1.2.3 && git push origin v1.2.3
+#
+# The release job uses the workflow's own GITHUB_TOKEN (contents: write), so no personal token or
+# secret is needed. The build is ad-hoc signed and not notarized; the release notes explain the
+# one-time "Open Anyway" step.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build, check and package
+    # Apple silicon runner; the app is built for arm64 only (see README → Install).
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcode-select -p
+          swift --version
+
+      - name: Pick version
+        # Tag builds take the version from the tag (v1.2.3 → 1.2.3); other builds keep Info.plist's.
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Release tags must look like v1.2.3 (got $GITHUB_REF_NAME)"
+              exit 1
+            fi
+          else
+            VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          fi
+          echo "VERSION=$VERSION" >>"$GITHUB_ENV"
+          echo "BUILD_NUMBER=$GITHUB_RUN_NUMBER" >>"$GITHUB_ENV"
+          echo "Version $VERSION (build $GITHUB_RUN_NUMBER)"
+
+      - name: Build and run checks
+        run: make check
+
+      - name: Build app and disk image
+        run: make dmg
+
+      - name: Summarize
+        run: |
+          APP=dist/GeminiUsageBar.app
+          {
+            echo "### GeminiUsageBar $VERSION (build $BUILD_NUMBER)"
+            echo
+            echo "- Architectures: \`$(lipo -archs "$APP/Contents/MacOS/GeminiUsageBar")\`"
+            echo "- Disk image: \`GeminiUsageBar-$VERSION.dmg\` ($(du -h "dist/GeminiUsageBar-$VERSION.dmg" | awk '{print $1}'))"
+            echo "- SHA-256: \`$(awk '{print $1}' "dist/GeminiUsageBar-$VERSION.dmg.sha256")\`"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload disk image
+        uses: actions/upload-artifact@v7
+        with:
+          name: GeminiUsageBar-${{ env.VERSION }}-build${{ env.BUILD_NUMBER }}
+          path: |
+            dist/GeminiUsageBar-*.dmg
+            dist/GeminiUsageBar-*.dmg.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download disk image
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          DMG="dist/GeminiUsageBar-$VERSION.dmg"
+          SUM="$DMG.sha256"
+          test -f "$DMG" && test -f "$SUM"
+          (cd dist && sha256sum -c "$(basename "$SUM")")
+          SHA="$(awk '{print $1}' "$SUM")"
+
+          cat >notes.md <<EOF
+          ## Install
+
+          1. Download **GeminiUsageBar-$VERSION.dmg** below and open it.
+          2. Drag **GeminiUsageBar** onto the **Applications** shortcut.
+          3. Open GeminiUsageBar from Applications. This build is not notarized, so the first time
+             macOS says it can't verify the app: click **Done**, open **System Settings → Privacy &
+             Security**, scroll down and click **Open Anyway**, then confirm.
+          4. Look for the sparkle in the menu bar and choose **Sign in with Google**.
+
+          Requires macOS 14 Sonoma or later on a Mac with Apple silicon.
+
+          SHA-256 of the disk image: \`$SHA\`
+          (check with \`shasum -a 256 -c GeminiUsageBar-$VERSION.dmg.sha256\` in the download folder)
+          EOF
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" "$SUM" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$DMG" "$SUM" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Gemini Usage Bar $VERSION" --notes-file notes.md --generate-notes
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets \
+            --jq '.url, (.assets[] | "  \(.name) (\(.size) bytes)")'

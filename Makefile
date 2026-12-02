@@ -4,6 +4,7 @@
 #   make app        release bundle at dist/GeminiUsageBar.app (UNIVERSAL=1 for arm64 + x86_64)
 #   make run        build the bundle and (re)launch it
 #   make install    build, copy to /Applications (or ~/Applications) and launch
+#   make dmg        release bundle packaged as dist/GeminiUsageBar-<version>.dmg (+ .sha256)
 #   make check      build everything (the app too), then run the fixture checks
 #   make preview    render the popover in every preview state into dist/previews/
 #   make icon       regenerate Resources/AppIcon.icns
@@ -13,7 +14,7 @@ APP_NAME := GeminiUsageBar
 APP := dist/$(APP_NAME).app
 PREVIEW_STATES := data setup error incident
 
-.PHONY: all build app universal run install check preview icon clean
+.PHONY: all build app universal run install dmg check preview icon clean
 
 all: build
 
@@ -35,6 +36,9 @@ run: app
 
 install:
 	./scripts/install.sh
+
+dmg:
+	BUILD=1 ./scripts/make-dmg.sh
 
 # `swift run` alone builds only the checks and the core library; build the app target first so
 # a compile error there fails `make check` too.

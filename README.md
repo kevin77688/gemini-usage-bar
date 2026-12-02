@@ -147,6 +147,27 @@ reporting all clear.
 
 ## Install
 
+### Download (recommended)
+
+Requirements: macOS 14 Sonoma or later on a Mac with Apple silicon.
+
+1. Download **GeminiUsageBar-<version>.dmg** from the
+   [latest release](https://github.com/kevin77688/gemini-usage-bar/releases/latest) and open it.
+2. Drag **GeminiUsageBar** onto the **Applications** shortcut.
+3. Open GeminiUsageBar from Applications. Release builds are signed ad hoc but not notarized, so the
+   first time macOS says it can't verify the app: click **Done**, open **System Settings → Privacy &
+   Security**, scroll down and click **Open Anyway**, then confirm. Later launches open normally.
+4. Look for the sparkle in the menu bar and choose **Sign in with Google**.
+
+To check the download, put the `.dmg.sha256` file from the release next to the disk image and run
+`shasum -a 256 -c GeminiUsageBar-<version>.dmg.sha256`.
+
+Every release is built by GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml))
+from the tagged source: it runs the checks, builds the app, packages the disk image and attaches it
+to the release. Each push to `main` also produces a disk image under the run's **Artifacts**.
+
+### Build from source
+
 Requirements: macOS 14 Sonoma or later and a Swift 5.9+ toolchain — Xcode 15+ or just the
 Command Line Tools (`xcode-select --install`).
 
@@ -174,6 +195,7 @@ browser's Safe Storage or the pasted cookie, choose **Always Allow** (details in
 | `UNIVERSAL=1 make app` | universal (arm64 + x86_64) bundle — only needed for Intel Macs |
 | `make run` | build the bundle and (re)launch it |
 | `make install` | build, install and launch |
+| `make dmg` | release bundle packaged as `dist/GeminiUsageBar-<version>.dmg` (drag-to-Applications disk image) plus its `.sha256` |
 | `make check` | build every target (the app too), then run the fixture-based checks (`swift run GeminiUsageChecks`) |
 | `make preview` | render the popover (light + dark, every state) into `dist/previews/` |
 | `make icon` | regenerate `Resources/AppIcon.icns` |
@@ -195,6 +217,19 @@ The app is built and signed on your Mac, so Gatekeeper doesn't get in the way. I
 another Mac (AirDrop, a download), macOS 15 and later block the first launch of an app that isn't
 notarized: try to open it once, then click **Open Anyway** in System Settings → Privacy & Security
 (on macOS 14, right-click → Open also works). A notarized Developer ID build opens normally.
+
+`make dmg` (and `scripts/make-dmg.sh`) never launches the app: it mounts the new image read-only,
+checks that the app's signature (with the hardened runtime) survived packaging and that the
+Applications shortcut is there, then writes the checksum. With `CODESIGN_IDENTITY` it also signs the
+disk image, and with `NOTARY_PROFILE` it notarizes and staples the image too.
+
+**Publishing a release:** bump nothing by hand. Push a tag and the workflow uses it as the version
+(`v1.2.3` → `CFBundleShortVersionString` 1.2.3, with the run number as `CFBundleVersion`):
+
+```sh
+git tag v1.2.3
+git push origin v1.2.3
+```
 
 The default build is native Apple silicon (arm64). A universal build also runs its arm64 slice on
 Apple silicon: the bundle sets `LSRequiresNativeExecution`, so macOS never opens it under Rosetta,
