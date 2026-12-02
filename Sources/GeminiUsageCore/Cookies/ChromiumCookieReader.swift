@@ -143,6 +143,28 @@ struct ChromiumCookieReader {
         return Date(timeIntervalSince1970: seconds + Double(microseconds % 1_000_000) / 1_000_000)
     }
 
+    /// Whether Chrome sends a partitioned (CHIPS) cookie with a top-level https request to the
+    /// cookie's own domain, which is how imported cookies are used. Chrome sends a partitioned
+    /// cookie only when the request's partition key equals the cookie's: the top-level site
+    /// (`top_frame_site_key`) plus whether a cross-site frame sat in between. A top-level
+    /// request's key is its own site with no cross-site ancestor, so a cookie partitioned under
+    /// the site of its own host goes out with it: a google.com cookie keyed "https://google.com"
+    /// that a google.com page (or a same-site frame in one) set is sent to gemini.google.com like
+    /// an unpartitioned one. A cookie set while another site was the top-level page, or below a
+    /// cross-site frame, never is.
+    ///
+    /// The key is a registrable domain (Chrome's schemeful site), so a cookie whose host lies under
+    /// it shares that site with every host the cookie domain-matches. Databases from before the
+    /// cross-site bit (partitions keyed by top-level site alone) read it as 0.
+    static func isOwnSitePartition(_ partitionKey: String, hasCrossSiteAncestor: Bool, host: String) -> Bool {
+        let scheme = "https://"
+        let key = partitionKey.lowercased()
+        guard !hasCrossSiteAncestor, key.hasPrefix(scheme) else { return false }
+        let site = String(key.dropFirst(scheme.count))
+        let domain = CookieMatching.normalizedDomain(host)
+        return !site.isEmpty && (domain == site || domain.hasSuffix("." + site))
+    }
+
     func cookies(home: URL, profileID: String, filter: CookieDomainFilter, temporaryRoot: URL) throws -> [BrowserCookie] {
         let root = browser.root(home: home)
         guard let database = ChromiumProfiles.cookieDatabase(root: root, profileID: profileID) else {
@@ -182,6 +204,8 @@ struct ChromiumCookieReader {
             column(["is_httponly", "httponly"], fallback: "0"),
             column(["has_expires"], fallback: "1"),
             column(["top_frame_site_key"], fallback: "''"), // absent before partitioned cookies (CHIPS)
+            // Absent while partitions were keyed by the top-level site alone.
+            column(["has_cross_site_ancestor"], fallback: "0"),
         ].joined(separator: ", ")
         let order = columns.contains("creation_utc") ? " ORDER BY creation_utc" : ""
         let sql = "SELECT \(select) FROM cookies\(order)"
@@ -193,9 +217,11 @@ struct ChromiumCookieReader {
         try db.forEachRow(sql) { row in
             let host = row.text(0)
             guard filter.matches(host) else { return }
-            // Partitioned (CHIPS) cookies were set inside another top-level site; they never apply
-            // to a first-party request (the Firefox reader skips them the same way).
-            guard row.text(9).isEmpty else { return }
+            let partitionKey = row.text(9)
+            let isPartitioned = !partitionKey.isEmpty
+            if isPartitioned, !Self.isOwnSitePartition(partitionKey, hasCrossSiteAncestor: row.int64(10) != 0, host: host) {
+                return
+            }
             let name = row.text(1)
             var value = row.text(2)
             if value.isEmpty {
@@ -217,7 +243,7 @@ struct ChromiumCookieReader {
                 }
             }
             let hasExpiry = row.int64(8) != 0
-            cookies.append(BrowserCookie(
+            var cookie = BrowserCookie(
                 domain: host,
                 name: name,
                 value: value,
@@ -225,7 +251,9 @@ struct ChromiumCookieReader {
                 expires: hasExpiry ? Self.date(fromChromiumTime: row.int64(5)) : nil,
                 isSecure: row.int64(6) != 0,
                 isHTTPOnly: row.int64(7) != 0
-            ))
+            )
+            cookie.isPartitioned = isPartitioned
+            cookies.append(cookie)
         }
 
         if encryptedCount > 0, decryptedCount == 0 {

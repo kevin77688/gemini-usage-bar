@@ -287,8 +287,8 @@ enum CookieChecks {
             let opera = try CookieSQLiteWriter(path: scratch.homeFile("Library/Application Support/com.operasoftware.Opera/Cookies"))
             try opera.exec(CookieDatabaseFixture.legacyChromiumSchema)
             try opera.exec("INSERT INTO meta VALUES('version','9');")
-            try CookieDatabaseFixture.insertChromium(Row(host: ".google.com", name: "SID", encrypted: encrypted("opera-sid", ".google.com", version: 9, password: "opera-test-password"), expires: future, httpOnly: true, created: 1), into: opera, legacy: true)
-            try CookieDatabaseFixture.insertChromium(Row(host: "google.com", name: "NID", value: "opera-nid", expires: future, secure: false, created: 2), into: opera, legacy: true)
+            try CookieDatabaseFixture.insertChromium(Row(host: ".google.com", name: "SID", encrypted: encrypted("opera-sid", ".google.com", version: 9, password: "opera-test-password"), expires: future, httpOnly: true, created: 1), into: opera, layout: .legacy)
+            try CookieDatabaseFixture.insertChromium(Row(host: "google.com", name: "NID", value: "opera-nid", expires: future, secure: false, created: 2), into: opera, layout: .legacy)
             opera.close()
 
             let log = CookieLookupLog()
@@ -412,37 +412,75 @@ enum CookieChecks {
             defer { scratch.remove() }
             typealias Row = CookieDatabaseFixture.ChromiumRow
 
+            // Chrome sends a partitioned cookie with a top-level gemini.google.com request only when
+            // it is partitioned under google.com itself with no cross-site frame in between.
             let chrome = try CookieSQLiteWriter(path: scratch.homeFile("Library/Application Support/Google/Chrome/Default/Cookies"))
             try chrome.exec(CookieDatabaseFixture.chromiumSchema)
             try chrome.exec("INSERT INTO meta VALUES('version','24');")
             for row in [
-                // Set while Google content was embedded on another site; older than the first-party
-                // NID, so it would win de-duplication if it were read.
-                Row(host: ".google.com", name: "NID", value: "partitioned-3p-value", expires: future, created: 1, topFrameSiteKey: "https://example.com"),
-                Row(host: ".google.com", name: "NID", value: "first-party-nid", expires: future, created: 2),
-                Row(host: ".google.com", name: "SID", value: "fake-sid", expires: future, created: 3),
-                // Partitioned under google.com itself: skipped too, as Firefox's reader does.
-                Row(host: "gemini.google.com", name: "PARTITIONED_ONLY", value: "p", expires: future, created: 4, topFrameSiteKey: "https://google.com"),
+                // Set while Google content was embedded on another site.
+                Row(host: ".google.com", name: "NID", value: "partitioned-3p-value", expires: future, created: 1,
+                    topFrameSiteKey: "https://example.com", hasCrossSiteAncestor: true),
+                // google.com's own partition and older than the unpartitioned NID: read, but an
+                // unpartitioned cookie of the same name always wins.
+                Row(host: ".google.com", name: "NID", value: "partitioned-1p-nid", expires: future, created: 2, topFrameSiteKey: "https://google.com"),
+                Row(host: ".google.com", name: "NID", value: "first-party-nid", expires: future, created: 3),
+                Row(host: ".google.com", name: "SID", value: "fake-sid", expires: future, created: 4),
+                // google.com's own partition, no unpartitioned twin: Chrome sends it, so it is kept.
+                Row(host: "gemini.google.com", name: "PARTITIONED_ONLY", value: "p", expires: future, created: 5, topFrameSiteKey: "https://google.com"),
+                // A more specific domain and path than the unpartitioned NID, and it still loses.
+                Row(host: "gemini.google.com", name: "NID", value: "partitioned-host-nid", path: "/u/0", expires: future, created: 6,
+                    topFrameSiteKey: "https://google.com"),
+                // google.com on top, but set below a cross-site frame: another partition.
+                Row(host: ".google.com", name: "CROSS_SITE_ANCESTOR", value: "x", expires: future, created: 7,
+                    topFrameSiteKey: "https://google.com", hasCrossSiteAncestor: true),
+                // Another top-level site, even without the cross-site bit.
+                Row(host: ".google.com", name: "OTHER_SITE", value: "o", expires: future, created: 8, topFrameSiteKey: "https://youtube.com"),
+                // An http page's partition never matches an https request.
+                Row(host: ".google.com", name: "HTTP_SITE", value: "h", expires: future, created: 9, topFrameSiteKey: "http://google.com"),
             ] {
                 try CookieDatabaseFixture.insertChromium(row, into: chrome)
             }
             chrome.close()
 
+            // Partitioned cookies but no has_cross_site_ancestor column (partitions were keyed by
+            // the top-level site alone): google.com's partition still counts, others don't.
+            let older = try CookieSQLiteWriter(path: scratch.homeFile("Library/Application Support/Microsoft Edge/Default/Cookies"))
+            try older.exec(CookieDatabaseFixture.chromiumSchemaWithoutCrossSiteBit)
+            try older.exec("INSERT INTO meta VALUES('version','21');")
+            for row in [
+                Row(host: ".google.com", name: "SID", value: "older-sid", expires: future, created: 1),
+                Row(host: ".google.com", name: "OLDER_1P", value: "older-1p", expires: future, created: 2, topFrameSiteKey: "https://google.com"),
+                Row(host: ".google.com", name: "OLDER_3P", value: "older-3p", expires: future, created: 3, topFrameSiteKey: "https://example.com"),
+            ] {
+                try CookieDatabaseFixture.insertChromium(row, into: older, layout: .withoutCrossSiteBit)
+            }
+            older.close()
+
             // A database from before partitioned cookies has no top_frame_site_key column.
             let legacy = try CookieSQLiteWriter(path: scratch.homeFile("Library/Application Support/Chromium/Default/Cookies"))
             try legacy.exec(CookieDatabaseFixture.legacyChromiumSchema)
             try legacy.exec("INSERT INTO meta VALUES('version','9');")
-            try CookieDatabaseFixture.insertChromium(Row(host: ".google.com", name: "SID", value: "legacy-sid", expires: future, created: 1), into: legacy, legacy: true)
+            try CookieDatabaseFixture.insertChromium(Row(host: ".google.com", name: "SID", value: "legacy-sid", expires: future, created: 1), into: legacy, layout: .legacy)
             legacy.close()
 
             let importer = BrowserCookieImporter(homeDirectory: scratch.home, temporaryDirectory: scratch.tmp) { _ in
                 throw UsageError.keychain("plaintext values need no Keychain")
             }
-            let cookies = try importer.cookies(for: BrowserProfile(browser: .chrome, profileID: "Default", displayName: "x"), domainSuffixes: ["google.com"])
-            t.expectEqual(cookies.map(\.value), ["first-party-nid", "fake-sid"], "partitioned cookies skipped")
-            t.expectEqual(CookieHeaderBuilder.header(for: usageURL, from: cookies, now: now), "NID=first-party-nid; SID=fake-sid",
-                          "the first-party NID is sent")
-            let legacyCookies = try importer.cookies(for: BrowserProfile(browser: .chromium, profileID: "Default", displayName: "x"), domainSuffixes: ["google.com"])
+            func profile(_ browser: BrowserKind) -> BrowserProfile {
+                BrowserProfile(browser: browser, profileID: "Default", displayName: "x")
+            }
+            let cookies = try importer.cookies(for: profile(.chrome), domainSuffixes: ["google.com"])
+            t.expectEqual(cookies.map(\.value), ["partitioned-1p-nid", "first-party-nid", "fake-sid", "p", "partitioned-host-nid"],
+                          "google.com's own partition kept; other sites, cross-site ancestors and http dropped")
+            t.expectEqual(CookieHeaderBuilder.header(for: usageURL, from: cookies, now: now), "NID=first-party-nid; SID=fake-sid; PARTITIONED_ONLY=p",
+                          "the unpartitioned NID is sent, not an older or more specific partitioned one")
+            t.expectEqual(CookieHeaderBuilder.header(for: usageURL, from: cookies.filter { $0.value != "first-party-nid" }, now: now),
+                          "NID=partitioned-host-nid; SID=fake-sid; PARTITIONED_ONLY=p",
+                          "without an unpartitioned NID the most specific partitioned one is sent")
+            let olderCookies = try importer.cookies(for: profile(.edge), domainSuffixes: ["google.com"])
+            t.expectEqual(olderCookies.map(\.value), ["older-sid", "older-1p"], "database without has_cross_site_ancestor")
+            let legacyCookies = try importer.cookies(for: profile(.chromium), domainSuffixes: ["google.com"])
             t.expectEqual(legacyCookies.map(\.value), ["legacy-sid"], "database without top_frame_site_key")
             t.expectEqual(scratch.leftoverTempEntries(), [], "temporary copies deleted")
         }

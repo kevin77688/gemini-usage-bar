@@ -311,7 +311,9 @@ enum CoreLogicChecks {
                 try writeFile(url, "#!/bin/sh\n\(body)\n")
                 return AntigravityClient(customPath: url.path, searchContext: noLookup, workingDirectory: workdir)
             }
-            func fetch(_ client: AntigravityClient, timeout: TimeInterval = 10) -> (result: Result<AntigravityUsage, Error>, seconds: TimeInterval) {
+            // Runs that should finish by themselves get a timeout far above their usual few
+            // milliseconds: on a busy machine launching a fresh script alone can take seconds.
+            func fetch(_ client: AntigravityClient, timeout: TimeInterval = 30) -> (result: Result<AntigravityUsage, Error>, seconds: TimeInterval) {
                 let start = Date()
                 let result = blocking { try await client.fetchUsage(timeout: timeout) }
                 return (result, Date().timeIntervalSince(start))
@@ -332,7 +334,7 @@ enum CoreLogicChecks {
 
             // Arguments, environment, working directory (created), stdin = /dev/null, no stray descriptors.
             let ok = try fakeAgy("agy-ok", """
-            if [ "$*" != "-p /usage --output-format json --print-timeout 5s" ]; then echo "unexpected arguments: $*" >&2; exit 2; fi
+            if [ "$*" != "-p /usage --output-format json --print-timeout 25s" ]; then echo "unexpected arguments: $*" >&2; exit 2; fi
             if [ "$AGY_CLI_DISABLE_AUTO_UPDATE" != "true" ]; then echo "auto-update not disabled" >&2; exit 3; fi
             if [ "$(/bin/pwd -P)" != "\(expectedWorkdir)" ]; then echo "unexpected working directory" >&2; exit 4; fi
             if IFS= read -r line; then echo "stdin is not empty" >&2; exit 5; fi
@@ -368,9 +370,10 @@ enum CoreLogicChecks {
                 /bin/cat "\(fixture.path)"
                 """)
                 let observed = blocking { () async throws -> (child: pid_t, responsible: pid_t, group: pid_t) in
-                    let task = Task { try await held.fetchUsage(timeout: 20) }
+                    let task = Task { try await held.fetchUsage(timeout: 30) }
                     var child: pid_t = 0
-                    let deadline = Date().addingTimeInterval(5)
+                    // Generous: on a busy machine launching a fresh script can take seconds.
+                    let deadline = Date().addingTimeInterval(20)
                     while child == 0, Date() < deadline {
                         if let pid = readPID(pidFile) { child = pid } else { try await Task.sleep(nanoseconds: 20_000_000) }
                     }
@@ -407,7 +410,8 @@ enum CoreLogicChecks {
             case .success(let usage): t.expectEqual(usage.groups.count, 2, "JSON after 360 KB of stdout noise")
             case .failure(let error): t.expect(false, "chatty agy failed: \(error)")
             }
-            t.expect(chattyRun.seconds < 8, "chatty agy finished in \(chattyRun.seconds)s")
+            // A child blocked on a full pipe would only end at the 30 s timeout.
+            t.expect(chattyRun.seconds < 25, "chatty agy finished in \(chattyRun.seconds)s")
 
             // 9 MB on stderr, past the 8 MB capture limit: the rest is drained and dropped, never
             // blocking agy, and stdout is still read.
@@ -419,7 +423,35 @@ enum CoreLogicChecks {
             case .success(let usage): t.expectEqual(usage.groups.count, 2, "JSON after 9 MB of stderr")
             case .failure(let error): t.expect(false, "flooding agy failed: \(error)")
             }
-            t.expect(flood.seconds < 8, "flooding agy finished in \(flood.seconds)s")
+            t.expect(flood.seconds < 25, "flooding agy finished in \(flood.seconds)s")
+
+            // Each stream keeps exactly its first `capturedOutputLimit` bytes, also when a read
+            // crosses the limit: 999-byte writes make reads end off the 64 KiB grid. A 251-byte
+            // cycle would show a dropped, repeated or misplaced chunk.
+            let limit = AntigravityClient.capturedOutputLimit
+            let cycle = Data((0..<251).map { UInt8($0) })
+            var pattern = Data(capacity: limit + 100_003 + cycle.count)
+            while pattern.count < limit + 100_003 { pattern.append(cycle) }
+            pattern = pattern.prefix(limit + 100_003)
+            let patternFile = root.appendingPathComponent("flood.bin")
+            try pattern.write(to: patternFile)
+            let capped = root.appendingPathComponent("agy-capped")
+            try writeFile(capped, """
+            #!/bin/sh
+            exec 3>&2
+            /bin/dd if="\(patternFile.path)" bs=999 2>/dev/null
+            /bin/dd if="\(patternFile.path)" bs=999 of=/dev/fd/3 2>/dev/null
+            """)
+            switch blocking({ try await AntigravityClient.runCapturingOutput(executable: capped, timeout: 30) }) {
+            case .success(let output):
+                t.expect(!output.timedOut, "capped run finished by itself")
+                t.expectEqual(output.stdout.count, limit, "stdout capped exactly at the limit")
+                t.expectEqual(output.stderr.count, limit, "stderr capped exactly at the limit")
+                t.expect(output.stdout == pattern.prefix(limit), "stdout keeps the first bytes, in order")
+                t.expect(output.stderr == pattern.prefix(limit), "stderr keeps the first bytes, in order")
+            case .failure(let error):
+                t.expect(false, "capped run failed: \(error)")
+            }
 
             // Failures.
             expectFailure(fetch(try fakeAgy("agy-fail", """
@@ -452,46 +484,101 @@ enum CoreLogicChecks {
                 $0 as? UsageError == .toolMissing(AntigravityClient.missingBinaryMessage)
             }
 
+            // The timeout checks below need agy's SIGTERM to land once the fake is running and has
+            // set up its signal handling. But on a busy machine launching a fresh script can take
+            // seconds (exec checks included), and a SIGTERM before the fake's first line proves
+            // nothing either way: that made these checks flaky with a fixed 1 s timeout. So each
+            // fake touches `ready` once it is set up, and a run that never did is repeated with a
+            // longer timeout; a run that did is conclusive. `attempt` gets the timeout to use.
+            typealias FetchRun = (result: Result<AntigravityUsage, Error>, seconds: TimeInterval)
+            func untilReady(_ ready: URL, _ attempt: (TimeInterval) -> FetchRun) -> (run: FetchRun, timeout: TimeInterval)? {
+                for timeout: TimeInterval in [1, 5, 20] {
+                    try? FileManager.default.removeItem(at: ready)
+                    let run = attempt(timeout)
+                    if FileManager.default.fileExists(atPath: ready.path) { return (run, timeout) }
+                    print("  (fake agy not set up within \(Int(timeout)) s, before its SIGTERM; trying a longer timeout)")
+                }
+                return nil
+            }
+
             // Hard timeout: SIGTERM...
-            let slow = fetch(try fakeAgy("agy-slow", "exec /bin/sleep 30"), timeout: 1)
-            expectFailure(slow.result, "timeout") { toolFailedMessage($0) == "agy timed out" }
-            t.expect(slow.seconds >= 0.9 && slow.seconds < 4, "SIGTERM after the timeout (took \(slow.seconds)s)")
+            let slowReady = root.appendingPathComponent("slow.ready")
+            let slowAgy = try fakeAgy("agy-slow", """
+            /bin/sleep 30 &
+            : > "\(slowReady.path)"
+            wait
+            """)
+            if let slow = untilReady(slowReady, { fetch(slowAgy, timeout: $0) }) {
+                let seconds = slow.run.seconds
+                let timeout = slow.timeout
+                expectFailure(slow.run.result, "timeout") { toolFailedMessage($0) == "agy timed out" }
+                t.expect(seconds >= timeout - 0.1 && seconds < timeout + 3,
+                         "SIGTERM after the timeout (took \(seconds)s with a \(Int(timeout)) s timeout)")
+            } else {
+                t.expect(false, "fake agy never started before its SIGTERM, even with a 20 s timeout")
+            }
 
             // ...sent to agy's whole process group, so helpers it started go too. This process
             // ignores SIGTERM meanwhile: agy must start with default handlers anyway (a shell can't
             // trap a signal that was ignored when it started, so the trap file proves it).
             let helperFile = root.appendingPathComponent("helper.pid")
             let trappedFile = root.appendingPathComponent("helper.trapped")
+            let groupReady = root.appendingPathComponent("helper.ready")
             let groupAgy = try fakeAgy("agy-helper", """
             trap 'echo TERM > "\(trappedFile.path)"; exit 0' TERM
             /bin/sleep 30 &
             echo $! > "\(helperFile.path)"
+            : > "\(groupReady.path)"
             wait
             """)
-            let previousTERM = signal(SIGTERM, SIG_IGN)
-            let grouped = fetch(groupAgy, timeout: 1)
-            signal(SIGTERM, previousTERM)
-            expectFailure(grouped.result, "timeout with a helper") { toolFailedMessage($0) == "agy timed out" }
-            t.expect(FileManager.default.fileExists(atPath: trappedFile.path), "agy has default signal handlers, not this process's SIG_IGN")
+            let grouped = untilReady(groupReady) { timeout in
+                // An earlier, inconclusive attempt's helper got the SIGTERM too; its files must not
+                // count for this attempt.
+                if let stale = readPID(helperFile), !waitUntilGone(stale, within: 10) { kill(stale, SIGKILL) }
+                for file in [helperFile, trappedFile] { try? FileManager.default.removeItem(at: file) }
+                let previousTERM = signal(SIGTERM, SIG_IGN)
+                defer { signal(SIGTERM, previousTERM) }
+                return fetch(groupAgy, timeout: timeout)
+            }
+            if let grouped {
+                expectFailure(grouped.run.result, "timeout with a helper") { toolFailedMessage($0) == "agy timed out" }
+                t.expect(FileManager.default.fileExists(atPath: trappedFile.path), "agy has default signal handlers, not this process's SIG_IGN")
+            } else {
+                t.expect(false, "fake agy never set its trap before its SIGTERM, even with a 20 s timeout")
+            }
             if let helper = readPID(helperFile) {
-                let gone = waitUntilGone(helper, within: 3)
+                let gone = waitUntilGone(helper, within: 10)
                 t.expect(gone, "helper in agy's process group terminated too")
                 if !gone { kill(helper, SIGKILL) }
             } else {
                 t.expect(false, "helper recorded its pid")
             }
 
-            // ...then SIGKILL when SIGTERM is ignored, well before the 5 s hard deadline. The fake
-            // gives up by itself after ~30 s, so a missing SIGKILL can't leave it running forever.
+            // ...then SIGKILL when SIGTERM is ignored, well before the hard deadline (the timeout
+            // + 4 s). The fake gives up by itself after ~30 s, so a missing SIGKILL can't leave it
+            // running forever.
             let stubbornFile = root.appendingPathComponent("stubborn.pid")
-            let stubborn = fetch(try fakeAgy("agy-stubborn", """
+            let stubbornReady = root.appendingPathComponent("stubborn.ready")
+            let stubbornAgy = try fakeAgy("agy-stubborn", """
             trap '' TERM
             echo $$ > "\(stubbornFile.path)"
+            : > "\(stubbornReady.path)"
             i=0
             while [ $i -lt 150 ]; do /bin/sleep 0.2; i=$((i+1)); done
-            """), timeout: 1)
-            expectFailure(stubborn.result, "timeout (TERM ignored)") { toolFailedMessage($0) == "agy timed out" }
-            t.expect(stubborn.seconds >= 2.5 && stubborn.seconds < 4.5, "SIGKILL ~2 s after SIGTERM (took \(stubborn.seconds)s)")
+            """)
+            let stubborn = untilReady(stubbornReady) { timeout in
+                try? FileManager.default.removeItem(at: stubbornFile)
+                return fetch(stubbornAgy, timeout: timeout)
+            }
+            if let stubborn {
+                let seconds = stubborn.run.seconds
+                let timeout = stubborn.timeout
+                expectFailure(stubborn.run.result, "timeout (TERM ignored)") { toolFailedMessage($0) == "agy timed out" }
+                t.expect(seconds >= timeout + 1.5 && seconds < timeout + 3.5,
+                         "SIGKILL ~2 s after SIGTERM (took \(seconds)s with a \(Int(timeout)) s timeout)")
+            } else {
+                t.expect(false, "fake agy never ignored SIGTERM before its SIGTERM, even with a 20 s timeout")
+            }
             if let pid = readPID(stubbornFile) {
                 errno = 0
                 let gone = kill(pid, 0) == -1 && errno == ESRCH
@@ -970,10 +1057,10 @@ enum CoreLogicChecks {
         return (0..<Int32(limit)).filter { fcntl($0, F_GETFD) != -1 }.count
     }
 
-    /// `openDescriptorCount()` once it is at most `limit`, or after 3 s (descriptors of a finished
-    /// run are closed asynchronously, right after it returns).
+    /// `openDescriptorCount()` once it is at most `limit`, or after 10 s (descriptors of a finished
+    /// run are closed asynchronously, right after it returns; the bound only matters on failure).
     static func settledDescriptorCount(atMost limit: Int) -> Int {
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(10)
         var count = openDescriptorCount()
         while count > limit, Date() < deadline {
             usleep(50_000)

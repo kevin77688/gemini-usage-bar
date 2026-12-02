@@ -259,6 +259,29 @@ enum AppLogicChecks {
             let other = incident("assist-1", codeAssist)
             let notTracked = merge(partial, snapshot([other], checked: [geminiApp, vertex, codeAssist], at: earlier), tracked)
             t.expectEqual(notTracked.snapshot.incidents, [], "incidents of services no longer tracked aren't carried")
+
+            // Carried only from a fresh previous check: just inside the baseline age it still is...
+            let maxAge = NotificationRules.maxStatusBaselineAge
+            let lastFresh = snapshot([cloud, app], at: now.addingTimeInterval(-(maxAge - 60)))
+            t.expectEqual(merge(partial, lastFresh, tracked).snapshot.incidents, [cloud], "previous check 5 h 59 min old: carried")
+
+            // ...but a stale one (the cache restored after the app was quit for 3 days) isn't: its
+            // incidents would show as current under this check's date, and that date would make
+            // them a fresh baseline for a false "Resolved" once the Cloud feed loads.
+            let restored = snapshot([cloud, app], at: now.addingTimeInterval(-3 * 24 * 3600))
+            let afterRestart = merge(partial, restored, tracked)
+            t.expectEqual(afterRestart.snapshot, partial, "stale previous check: nothing carried, the snapshot keeps its date")
+            t.expectEqual(afterRestart.unchecked.map(\.id), [vertex.id], "the failed feed's service is still reported unchecked")
+            t.expectEqual(afterRestart.snapshot.overall, .operational, "only what this check saw")
+            let firstPoll = evaluate(restored, afterRestart.snapshot, ["cloud-1", "app-1"])
+            t.expectEqual(firstPoll.resolved, [], "stale baseline: no 'Resolved'")
+            t.expectEqual(firstPoll.opened, [])
+            let cloudBack = snapshot([], at: now.addingTimeInterval(180))
+            t.expectEqual(evaluate(afterRestart.snapshot, cloudBack, firstPoll.announced).resolved, [],
+                          "the Cloud feed loads 3 min later: no 'Resolved' for the 3-day-old incident")
+            let atLimit = snapshot([cloud, app], at: now.addingTimeInterval(-maxAge))
+            t.expectEqual(merge(partial, atLimit, tracked).snapshot, partial, "exactly the baseline age: stale, as for 'Resolved'")
+            t.expectEqual(evaluate(atLimit, partial, ["cloud-1", "app-1"]).resolved, [], "the same boundary in evaluateStatus")
         }
     }
 

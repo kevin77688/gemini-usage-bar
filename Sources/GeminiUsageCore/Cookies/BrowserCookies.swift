@@ -14,6 +14,10 @@ public struct BrowserCookie: Sendable, Equatable, Hashable {
     public var expires: Date?
     public var isSecure: Bool
     public var isHTTPOnly: Bool
+    /// A partitioned (CHIPS) cookie. The Chromium reader keeps only those partitioned under their
+    /// own site, and `CookieHeaderBuilder` never sends one in place of an unpartitioned cookie of
+    /// the same name.
+    var isPartitioned = false
 
     public init(domain: String, name: String, value: String, path: String = "/", expires: Date? = nil, isSecure: Bool = true, isHTTPOnly: Bool = false) {
         self.domain = domain
@@ -38,8 +42,10 @@ public enum CookieHeaderBuilder {
     /// gemini.google.com; "accounts.google.com" does not), `__Host-` cookies match their exact host
     /// only, the cookie path must be a prefix of the request path on a "/" boundary, and cookies whose
     /// name/value would corrupt the header (control characters, ";") are skipped. Among cookies with
-    /// the same name the longest domain wins, then the longest path, then the earliest in `cookies`.
-    /// Output order: longest path first, then the order of `cookies`.
+    /// the same name an unpartitioned one beats a partitioned (CHIPS) one whatever their domains and
+    /// paths, so partitioned cookies can only add names, never replace a value the unpartitioned
+    /// ones supply; otherwise the longest domain wins, then the longest path, then the earliest in
+    /// `cookies`. Output order: longest path first, then the order of `cookies`.
     public static func header(for url: URL, from cookies: [BrowserCookie], now: Date = Date()) -> String {
         guard let rawHost = URLComponents(url: url, resolvingAgainstBaseURL: true)?.host, !rawHost.isEmpty else { return "" }
         let host = CookieMatching.canonicalHost(rawHost)
@@ -65,9 +71,14 @@ public enum CookieHeaderBuilder {
 
             let candidate = Candidate(cookie: cookie, index: index, domainLength: domain.utf8.count, pathLength: path.utf8.count)
             if let current = best[cookie.name] {
-                let moreSpecific = candidate.domainLength > current.domainLength
-                    || (candidate.domainLength == current.domainLength && candidate.pathLength > current.pathLength)
-                if moreSpecific { best[cookie.name] = candidate }
+                let wins: Bool
+                if cookie.isPartitioned != current.cookie.isPartitioned {
+                    wins = !cookie.isPartitioned
+                } else {
+                    wins = candidate.domainLength > current.domainLength
+                        || (candidate.domainLength == current.domainLength && candidate.pathLength > current.pathLength)
+                }
+                if wins { best[cookie.name] = candidate }
             } else {
                 best[cookie.name] = candidate
             }
@@ -200,7 +211,10 @@ public final class BrowserCookieImporter: @unchecked Sendable {
     /// Blocking — call off the main thread.
     ///
     /// Databases are read from a private copy that is deleted before returning. Expired cookies are
-    /// returned as stored (`CookieHeaderBuilder` drops them). Errors never contain cookie values.
+    /// returned as stored (`CookieHeaderBuilder` drops them). Of the partitioned (CHIPS) cookies,
+    /// Chromium-family browsers contribute those partitioned under their own site, which go out
+    /// with a top-level request like unpartitioned ones; Firefox contributes none. Errors never
+    /// contain cookie values.
     public func cookies(for profile: BrowserProfile, domainSuffixes: [String]) throws -> [BrowserCookie] {
         let filter = CookieDomainFilter(domainSuffixes)
         guard !filter.isEmpty else { return [] }

@@ -48,7 +48,8 @@ public enum NotificationRules {
     /// enabled threshold lowers it; higher ones never raise it, so peaks from 25% up are always
     /// remembered and changing the thresholds never makes current usage look like a reset.
     public static let fallbackResetLevel = 25
-    /// "Resolved" is only trusted against a reasonably fresh previous snapshot.
+    /// "Resolved" is only trusted against a reasonably fresh previous snapshot, and only such a
+    /// snapshot's incidents are carried through a partial check.
     public static let maxStatusBaselineAge: TimeInterval = 6 * 60 * 60
     /// Prefix of the Gemini app window ids ("gemini.fiveHour", "gemini.weekly"). Their memory
     /// belongs to one Google account (see `bindMemory`).
@@ -164,9 +165,7 @@ public enum NotificationRules {
         announced.formUnion(previousIDs.intersection(currentIDs))
 
         var resolved: [StatusIncident] = []
-        let baselineIsFresh = previous.map {
-            current.fetchedAt.timeIntervalSince($0.fetchedAt) < maxStatusBaselineAge
-        } ?? false
+        let baselineIsFresh = previous.map { isFreshBaseline($0, for: current) } ?? false
         let checkedServices = Set(current.checkedServiceIDs)
         for incident in previousIncidents where !currentIDs.contains(incident.id) {
             // Gone because the user stopped tracking its services: not a resolution.
@@ -184,6 +183,12 @@ public enum NotificationRules {
     /// a feed is down, no repeated banner when it loads again, and "Resolved" still fires then.
     /// Also returns the tracked services that weren't checked (empty for a complete check, which
     /// is returned unchanged).
+    ///
+    /// Only a fresh previous snapshot (see `maxStatusBaselineAge`) is carried from. A stale one,
+    /// such as the cache restored after days with the app quit, says nothing about now: carrying
+    /// it would show old incidents as current under this check's date, and that new date would
+    /// make them a fresh baseline for a false "Resolved" once the feed loads. The failed feeds'
+    /// services are then just reported as unchecked.
     public static func mergePartialStatus(
         _ current: StatusSnapshot,
         previous: StatusSnapshot?,
@@ -194,7 +199,7 @@ public enum NotificationRules {
         for service in services where !checked.contains(service.id) && !unchecked.contains(where: { $0.id == service.id }) {
             unchecked.append(service)
         }
-        guard !unchecked.isEmpty, let previous else { return (current, unchecked) }
+        guard !unchecked.isEmpty, let previous, isFreshBaseline(previous, for: current) else { return (current, unchecked) }
 
         let uncheckedIDs = Set(unchecked.map(\.id))
         let currentIDs = Set(current.incidents.map(\.id))
@@ -210,6 +215,12 @@ public enum NotificationRules {
             fetchedAt: current.fetchedAt
         )
         return (merged, unchecked)
+    }
+
+    /// The one freshness rule for comparing two status checks, so a snapshot `mergePartialStatus`
+    /// won't carry from is also one `evaluateStatus` won't resolve against.
+    static func isFreshBaseline(_ previous: StatusSnapshot, for current: StatusSnapshot) -> Bool {
+        current.fetchedAt.timeIntervalSince(previous.fetchedAt) < maxStatusBaselineAge
     }
 
     // MARK: - Text

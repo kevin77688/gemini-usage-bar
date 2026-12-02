@@ -285,6 +285,9 @@ final class AntigravityProcessRunner: @unchecked Sendable {
         return fd
     }
 
+    /// Reads what `fd` has buffered, keeping at most `maxCapturedBytes`: a chunk that crosses the
+    /// cap is cut at it, and everything after is read and dropped so the child never blocks on a
+    /// full pipe.
     private func drain(_ fd: Int32) {
         guard let capture = captures[fd], !capture.closed else { return }
         while true {
@@ -292,8 +295,9 @@ final class AntigravityProcessRunner: @unchecked Sendable {
                 read(fd, buffer.baseAddress, buffer.count)
             }
             if count > 0 {
-                if capture.data.count < Self.maxCapturedBytes {
-                    capture.data.append(contentsOf: readBuffer[0..<count])
+                let room = Self.maxCapturedBytes - capture.data.count
+                if room > 0 {
+                    capture.data.append(contentsOf: readBuffer[0..<min(count, room)])
                 }
                 continue
             }
@@ -448,4 +452,25 @@ final class AntigravityProcessRunner: @unchecked Sendable {
         }
         return unsafeBitCast(symbol, to: DisclaimFunction.self)
     }()
+}
+
+extension AntigravityClient {
+    /// Test seam: the most the runner keeps of each output stream.
+    @_spi(Testing)
+    public static let capturedOutputLimit = AntigravityProcessRunner.maxCapturedBytes
+
+    /// Test seam: runs `executable` (no arguments, empty environment, its own folder as working
+    /// directory) through the runner `fetchUsage` uses and returns the output exactly as kept;
+    /// `fetchUsage` only exposes what it parses from it.
+    @_spi(Testing)
+    public static func runCapturingOutput(executable: URL, timeout: TimeInterval) async throws -> (stdout: Data, stderr: Data, timedOut: Bool) {
+        let output = try await AntigravityProcessRunner.run(
+            executable: executable,
+            arguments: [],
+            environment: [:],
+            currentDirectory: executable.deletingLastPathComponent(),
+            timeout: timeout
+        )
+        return (output.stdout, output.stderr, output.timedOut)
+    }
 }

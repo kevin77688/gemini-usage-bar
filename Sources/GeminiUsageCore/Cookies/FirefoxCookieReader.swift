@@ -178,8 +178,10 @@ enum FirefoxCookieReader {
             let host = row.text(0)
             guard filter.matches(host) else { return }
             let attributes = row.text(7)
-            // Partitioned (Total Cookie Protection / CHIPS) and private-window cookies never apply
-            // to a first-party request.
+            // Private-window cookies never apply. Partitioned ones (Total Cookie Protection, CHIPS)
+            // are dropped too, although a CHIPS cookie partitioned under its own site would go out
+            // with a top-level request: unlike the Chromium reader, this one doesn't parse the
+            // partition key.
             if attributes.contains("partitionKey=") || attributes.contains("privateBrowsingId=") { return }
             let cookie = BrowserCookie(
                 domain: host,
