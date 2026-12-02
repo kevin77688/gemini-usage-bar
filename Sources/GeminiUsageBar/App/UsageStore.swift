@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import GeminiUsageCore
@@ -27,6 +28,55 @@ final class UsageStore: ObservableObject {
     let webSession: WebSessionManager
     let notifications: NotificationManager
 
+    /// Keychain account (service `KeychainStore.service`) holding the pasted Cookie header.
+    static let manualCookieAccount = "gemini-cookie-header"
+
+    private enum Timing {
+        /// `refreshAll(force: false)` and timer ticks skip a source started less than this ago.
+        static let minRefreshInterval: TimeInterval = 30
+        /// "Antigravity at most once per 2 minutes" (a little slack for timer tolerance).
+        static let antigravityMinInterval: TimeInterval = 115
+        static let statusInterval: TimeInterval = 10 * 60
+        static let statusIncidentInterval: TimeInterval = 3 * 60
+        static let wakeDelay: Duration = .seconds(5)
+        static let emailLookupInterval: TimeInterval = 6 * 60 * 60
+        /// After a failed web-session recovery, don't reload the hidden page on every refresh.
+        static let webRecoveryBackoff: TimeInterval = 15 * 60
+    }
+
+    // MARK: Private state
+
+    private var isStarted = false
+    private var usageTimer: Timer?
+    private var statusTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
+    private var wakeRefreshTask: Task<Void, Never>?
+    private var cancellables = Set<AnyCancellable>()
+
+    // One lane per source: a source is never fetched twice at the same time.
+    private lazy var geminiLane = RefreshLane { [weak self] in self?.updateRefreshingState() }
+    private lazy var antigravityLane = RefreshLane { [weak self] in self?.updateRefreshingState() }
+    private lazy var statusLane = RefreshLane { [weak self] in self?.updateRefreshingState() }
+
+    // Created lazily so `init` (previews, CLI) never sets up networking.
+    private lazy var geminiClient = GeminiWebClient()
+    private lazy var statusClient = GoogleStatusClient()
+
+    /// Bumped when credentials are replaced or removed; results of older fetches are dropped.
+    private var geminiEpoch = 0
+    /// Inputs each source's latest fetch started with (settings observers skip no-op changes).
+    private var lastGeminiInputs: String?
+    private var lastAntigravityInputs: String?
+    private var lastStatusInputs: String?
+    /// `geminiInputs` that produced `gemini`, so numbers/e-mail of another account are never shown.
+    private var geminiIdentity: String?
+    private var geminiEmailCheckedAt: Date?
+    private var webRecoveryBlockedUntil: Date?
+
+    private var profilesTask: Task<[BrowserProfile], Never>?
+    /// Profile picked via `useBrowserProfile`, used if a rescan does not list it (yet).
+    private var chosenProfile: BrowserProfile?
+
     init(settings: AppSettings, webSession: WebSessionManager, notifications: NotificationManager) {
         self.settings = settings
         self.webSession = webSession
@@ -36,45 +86,158 @@ final class UsageStore: ObservableObject {
     // MARK: Lifecycle
 
     /// Restores the cached snapshot, starts timers and wake observers, kicks off a refresh.
-    func start() {}
+    func start() {
+        guard !isStarted else { return }
+        isStarted = true
 
-    func stop() {}
+        restoreSnapshot()
+        reloadBrowserProfiles()
+        loadManualCookieFlag()
+        antigravityAvailable = AntigravityClient.locateBinary(customPath: customAntigravityPath) != nil
+        notifications.requestAuthorizationIfNeeded()
+
+        scheduleUsageTimer(minutes: settings.refreshIntervalMinutes)
+        scheduleStatusTimer()
+        observeWake()
+        observeSettings()
+
+        Task { await webSession.reloadSessionState() }
+        refreshAll(force: true)
+    }
+
+    func stop() {
+        guard isStarted else { return }
+        isStarted = false
+        usageTimer?.invalidate()
+        usageTimer = nil
+        statusTimer?.invalidate()
+        statusTimer = nil
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        cancellables.removeAll()
+        geminiLane.cancel()
+        antigravityLane.cancel()
+        statusLane.cancel()
+    }
 
     // MARK: Refreshing
 
     /// Fire-and-forget refresh of every enabled source. `force` bypasses the min-interval guard.
-    func refreshAll(force: Bool = false) {}
+    func refreshAll(force: Bool = false) {
+        let now = Date()
+        if force || geminiLane.isDue(minInterval: Timing.minRefreshInterval, now: now) {
+            startGeminiRefresh(rerunIfBusy: false)
+        }
+        if force || antigravityLane.isDue(minInterval: Timing.antigravityMinInterval, now: now) {
+            startAntigravityRefresh(rerunIfBusy: false)
+        }
+        if force || statusLane.isDue(minInterval: Timing.minRefreshInterval, now: now) {
+            startStatusRefresh(rerunIfBusy: false)
+        }
+    }
 
-    func refreshGemini() async {}
+    func refreshGemini() async {
+        await startGeminiRefresh(rerunIfBusy: false).value
+    }
 
-    func refreshAntigravity() async {}
+    func refreshAntigravity() async {
+        await startAntigravityRefresh(rerunIfBusy: false).value
+    }
 
-    func refreshStatus() async {}
+    func refreshStatus() async {
+        await startStatusRefresh(rerunIfBusy: false).value
+    }
 
     // MARK: Credentials
 
     /// Validates + stores a pasted cookie in the Keychain, switches the source to `.manual`, refreshes.
     /// Throws `UsageError` when the text holds no Google session cookie.
-    func saveManualCookie(_ raw: String) throws {}
+    func saveManualCookie(_ raw: String) throws {
+        let header = CookieHeaderBuilder.normalizePastedHeader(raw)
+        guard !header.isEmpty, CookieHeaderBuilder.looksLikeGoogleSession(header) else {
+            throw UsageError.other("That doesn't contain a Google session cookie (SID / __Secure-1PSID). Copy the full Cookie header from gemini.google.com.")
+        }
+        try KeychainStore.save(header, account: Self.manualCookieAccount)
+        hasManualCookie = true
+        credentialsReplaced()
+        settings.credentialSource = .manual
+        startGeminiRefresh(rerunIfBusy: true)
+    }
 
-    func clearManualCookie() {}
+    func clearManualCookie() {
+        KeychainStore.delete(account: Self.manualCookieAccount)
+        hasManualCookie = false
+        guard settings.credentialSource == .manual else { return }
+        credentialsReplaced()
+        settings.credentialSource = .none
+        startGeminiRefresh(rerunIfBusy: true)
+    }
 
     /// Switches to browser-cookie mode for `profile` and refreshes.
-    func useBrowserProfile(_ profile: BrowserProfile) {}
+    func useBrowserProfile(_ profile: BrowserProfile) {
+        chosenProfile = profile
+        settings.browserProfileID = profile.id
+        settings.credentialSource = .browser
+        startGeminiRefresh(rerunIfBusy: true)
+    }
 
     /// Re-scans installed browsers (no Keychain prompts).
-    func reloadBrowserProfiles() {}
+    func reloadBrowserProfiles() {
+        profilesTask = Task { [weak self] () -> [BrowserProfile] in
+            let profiles = await Task.detached(priority: .utility) {
+                BrowserCookieImporter().availableProfiles()
+            }.value
+            self?.browserProfiles = profiles
+            return profiles
+        }
+    }
 
     /// Called after the sign-in window reports success: switches to `.webLogin` and refreshes.
-    func didFinishWebLogin(success: Bool) {}
+    func didFinishWebLogin(success: Bool) {
+        guard success else { return }
+        credentialsReplaced()
+        settings.credentialSource = .webLogin
+        startGeminiRefresh(rerunIfBusy: true)
+    }
 
     /// Forgets every credential (manual cookie, WebKit session) and sets the source to `.none`.
-    func signOut() async {}
+    func signOut() async {
+        // Synchronous part first, so no refresh can pick up the old credentials meanwhile.
+        credentialsReplaced()
+        clearManualCookie()
+        settings.credentialSource = .none
+        await webSession.signOut()
+        startGeminiRefresh(rerunIfBusy: true)
+    }
 
     // MARK: Derived values
 
     /// Fraction shown in the menu bar according to `settings.menuBarMetric` (nil = unknown).
-    var menuBarFraction: Double? { nil }
+    var menuBarFraction: Double? {
+        // Gemini app numbers when that source is on and has data, otherwise Antigravity's.
+        let geminiUsage = settings.geminiAppEnabled ? gemini : nil
+        let antigravityWindows = settings.antigravityEnabled ? (antigravity?.windows ?? []) : []
+        func highest(_ windows: [UsageWindow]) -> Double? {
+            windows.compactMap(\.usedFraction).max()
+        }
+        switch settings.menuBarMetric {
+        case .fiveHour:
+            if let geminiUsage { return geminiUsage.fiveHour?.usedFraction }
+            return highest(antigravityWindows.filter { $0.kind == .fiveHour })
+        case .weekly:
+            if let geminiUsage { return geminiUsage.weekly?.usedFraction }
+            return highest(antigravityWindows.filter { $0.kind == .weekly })
+        case .highest:
+            if let geminiUsage { return highest(geminiUsage.windows) }
+            return highest(antigravityWindows)
+        case .antigravity:
+            return highest(antigravityWindows)
+        }
+    }
 
     var menuBarLevel: UsageLevel { UsageLevel.level(for: menuBarFraction) }
 
@@ -100,5 +263,608 @@ final class UsageStore: ObservableObject {
         self.status = status
         self.lastRefresh = lastRefresh
         self.antigravityAvailable = antigravity != nil || antigravityError != nil
+    }
+
+    // MARK: - Gemini app
+
+    @discardableResult
+    private func startGeminiRefresh(rerunIfBusy: Bool) -> Task<Void, Never> {
+        geminiLane.run(rerunIfBusy: rerunIfBusy) { [weak self] in
+            await self?.performGeminiRefresh()
+        }
+    }
+
+    /// Settings that decide which account/credentials the Gemini numbers belong to.
+    private var geminiInputs: String {
+        var parts = [settings.geminiAppEnabled ? "on" : "off", settings.credentialSource.rawValue, String(settings.accountIndex)]
+        if settings.credentialSource == .browser {
+            parts.append(settings.browserProfileID ?? "")
+        }
+        return parts.joined(separator: "|")
+    }
+
+    /// False once credentials/settings changed under a running fetch (its result must be dropped).
+    private func isCurrentGemini(epoch: Int, inputs: String) -> Bool {
+        epoch == geminiEpoch && inputs == geminiInputs && !Task.isCancelled
+    }
+
+    private func performGeminiRefresh() async {
+        let epoch = geminiEpoch
+        let inputs = geminiInputs
+        let inputsChanged = lastGeminiInputs != nil && lastGeminiInputs != inputs
+        lastGeminiInputs = inputs
+
+        guard settings.geminiAppEnabled else {
+            if gemini != nil || geminiError != nil || geminiIdentity != nil {
+                clearGeminiData(error: nil)
+            }
+            return
+        }
+        if inputsChanged {
+            // The previous error was about other credentials.
+            geminiError = nil
+        }
+        if gemini != nil, geminiIdentity != inputs {
+            // Settings now point at other credentials: never show the previous account's numbers.
+            clearGeminiData(error: geminiError)
+        }
+
+        let source = settings.credentialSource
+        let accountIndex = settings.accountIndex
+        let usageURL = GeminiWebClient.usageURL(accountIndex: accountIndex)
+
+        var credentials: GeminiCredentials
+        do {
+            credentials = try await resolveCredentials(source: source, accountIndex: accountIndex, usageURL: usageURL)
+        } catch {
+            guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+            geminiError = Self.usageError(from: error)
+            return
+        }
+        guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+
+        var result = await fetchGemini(with: credentials)
+        if source == .webLogin, Self.isSignedOut(result), webRecoveryAllowed {
+            // Google may only want fresher short-lived cookies: let the page rotate them, retry once.
+            let recovered = await webSession.refreshSession(accountIndex: accountIndex)
+            guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+            if recovered, let header = await webSession.cookieHeader(for: usageURL) {
+                guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+                credentials = GeminiCredentials(cookieHeader: header, userAgent: WebSessionManager.safariUserAgent, accountIndex: accountIndex)
+                result = await fetchGemini(with: credentials)
+                guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+            }
+            if case .success = result {
+                webRecoveryBlockedUntil = nil
+            } else {
+                webRecoveryBlockedUntil = Date().addingTimeInterval(Timing.webRecoveryBackoff)
+            }
+        }
+
+        switch result {
+        case .failure(let error):
+            // Keep showing the last good numbers, with the error line.
+            geminiError = error
+        case .success(var usage):
+            let now = Date()
+            var shouldLookUpEmail = false
+            if usage.accountEmail != nil {
+                geminiEmailCheckedAt = now
+            } else {
+                usage.accountEmail = gemini?.accountEmail
+                if geminiEmailCheckedAt.map({ now.timeIntervalSince($0) >= Timing.emailLookupInterval }) ?? true {
+                    geminiEmailCheckedAt = now
+                    shouldLookUpEmail = true
+                }
+            }
+            gemini = usage
+            geminiIdentity = inputs
+            geminiError = nil
+            lastRefresh = now
+            notifications.evaluate(windows: usage.windows, sourceName: "Gemini app")
+            saveSnapshot()
+            if shouldLookUpEmail {
+                await lookUpAccountEmail(credentials: credentials, epoch: epoch, inputs: inputs)
+            }
+        }
+    }
+
+    /// The GraphQL answer has no e-mail; the /usage HTML does (display only). Errors are ignored.
+    private func lookUpAccountEmail(credentials: GeminiCredentials, epoch: Int, inputs: String) async {
+        guard let page = try? await geminiClient.fetchUsageFromHTML(credentials: credentials) else { return }
+        guard isCurrentGemini(epoch: epoch, inputs: inputs), geminiIdentity == inputs, gemini != nil else { return }
+        let email = page.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !email.isEmpty, gemini?.accountEmail != email else { return }
+        gemini?.accountEmail = email
+        saveSnapshot()
+    }
+
+    private func fetchGemini(with credentials: GeminiCredentials) async -> Result<GeminiAppUsage, UsageError> {
+        do {
+            return .success(try await geminiClient.fetchUsage(credentials: credentials))
+        } catch {
+            return .failure(Self.usageError(from: error))
+        }
+    }
+
+    private func resolveCredentials(
+        source: AppSettings.CredentialSource,
+        accountIndex: Int,
+        usageURL: URL
+    ) async throws -> GeminiCredentials {
+        switch source {
+        case .none:
+            throw UsageError.notConfigured
+
+        case .webLogin:
+            guard let header = await webSession.cookieHeader(for: usageURL) else {
+                throw UsageError.signedOut("Sign in with Google again.")
+            }
+            return GeminiCredentials(cookieHeader: header, userAgent: WebSessionManager.safariUserAgent, accountIndex: accountIndex)
+
+        case .browser:
+            guard let profileID = settings.browserProfileID,
+                  let profile = await browserProfile(withID: profileID) else {
+                throw UsageError.notConfigured
+            }
+            // Re-imported on every refresh (never persisted); may block on a Keychain prompt.
+            let cookies = try await Task.detached(priority: .userInitiated) {
+                try BrowserCookieImporter().cookies(for: profile, domainSuffixes: ["google.com"])
+            }.value
+            let header = CookieHeaderBuilder.header(for: usageURL, from: cookies)
+            guard !header.isEmpty, CookieHeaderBuilder.looksLikeGoogleSession(header) else {
+                throw UsageError.signedOut("No Google session found in \(profile.browser.displayName). Sign in to gemini.google.com there first.")
+            }
+            return GeminiCredentials(cookieHeader: header, userAgent: profile.browser.userAgent, accountIndex: accountIndex)
+
+        case .manual:
+            let account = Self.manualCookieAccount
+            let stored = await Task.detached(priority: .userInitiated) {
+                KeychainStore.load(account: account)
+            }.value
+            guard let header = stored?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty else {
+                hasManualCookie = false
+                throw UsageError.notConfigured
+            }
+            hasManualCookie = true
+            // The origin browser is unknown; Chrome's UA is the most likely match for a pasted header.
+            return GeminiCredentials(cookieHeader: header, userAgent: BrowserKind.chrome.userAgent, accountIndex: accountIndex)
+        }
+    }
+
+    private func browserProfile(withID id: String) async -> BrowserProfile? {
+        if let match = browserProfiles.first(where: { $0.id == id }) {
+            return match
+        }
+        // At launch the first refresh can run before the profile scan has finished.
+        if profilesTask == nil {
+            reloadBrowserProfiles()
+        }
+        if let scanned = await profilesTask?.value, let match = scanned.first(where: { $0.id == id }) {
+            return match
+        }
+        if let chosenProfile, chosenProfile.id == id {
+            return chosenProfile
+        }
+        return nil
+    }
+
+    private var webRecoveryAllowed: Bool {
+        guard let until = webRecoveryBlockedUntil else { return true }
+        return Date() >= until
+    }
+
+    /// New or removed credentials: drop in-flight results and the previous session's data.
+    private func credentialsReplaced() {
+        geminiEpoch &+= 1
+        webRecoveryBlockedUntil = nil
+        clearGeminiData(error: nil)
+    }
+
+    private func clearGeminiData(error: UsageError?) {
+        let hadData = gemini != nil || geminiIdentity != nil
+        gemini = nil
+        geminiError = error
+        geminiIdentity = nil
+        geminiEmailCheckedAt = nil
+        if hadData {
+            saveSnapshot()
+        }
+    }
+
+    private func loadManualCookieFlag() {
+        // With the pasted cookie in use, the first refresh reads the Keychain anyway.
+        guard settings.credentialSource != .manual else { return }
+        let account = Self.manualCookieAccount
+        Task { [weak self] in
+            let stored = await Task.detached(priority: .utility) {
+                KeychainStore.load(account: account) != nil
+            }.value
+            if stored {
+                self?.hasManualCookie = true
+            }
+        }
+    }
+
+    // MARK: - Antigravity
+
+    @discardableResult
+    private func startAntigravityRefresh(rerunIfBusy: Bool) -> Task<Void, Never> {
+        antigravityLane.run(rerunIfBusy: rerunIfBusy) { [weak self] in
+            await self?.performAntigravityRefresh()
+        }
+    }
+
+    /// nil = auto-detect.
+    private var customAntigravityPath: String? {
+        let trimmed = settings.antigravityPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : (trimmed as NSString).expandingTildeInPath
+    }
+
+    private var antigravityInputs: String {
+        "\(settings.antigravityEnabled ? "on" : "off")|\(customAntigravityPath ?? "")"
+    }
+
+    private func performAntigravityRefresh() async {
+        let inputs = antigravityInputs
+        lastAntigravityInputs = inputs
+
+        guard settings.antigravityEnabled else {
+            if antigravity != nil || antigravityError != nil {
+                antigravity = nil
+                antigravityError = nil
+                saveSnapshot()
+            }
+            return
+        }
+        let customPath = customAntigravityPath
+        guard AntigravityClient.locateBinary(customPath: customPath) != nil else {
+            antigravityAvailable = false
+            antigravityError = .toolMissing(customPath.map { "Antigravity CLI not found at \($0)." } ?? "Antigravity CLI (agy) not found.")
+            return
+        }
+        antigravityAvailable = true
+
+        do {
+            let usage = try await AntigravityClient(customPath: customPath).fetchUsage()
+            guard inputs == antigravityInputs, !Task.isCancelled else { return }
+            antigravity = usage
+            antigravityError = nil
+            lastRefresh = Date()
+            // Per group, so titles say which quota it is ("Antigravity (Claude + GPT) · Weekly limit at 75%").
+            for group in usage.groups {
+                notifications.evaluate(windows: group.windows, sourceName: "Antigravity (\(group.shortName))")
+            }
+            saveSnapshot()
+        } catch {
+            guard inputs == antigravityInputs, !Task.isCancelled else { return }
+            antigravityError = Self.usageError(from: error)
+        }
+    }
+
+    // MARK: - Status
+
+    @discardableResult
+    private func startStatusRefresh(rerunIfBusy: Bool) -> Task<Void, Never> {
+        statusLane.run(rerunIfBusy: rerunIfBusy) { [weak self] in
+            await self?.performStatusRefresh()
+        }
+    }
+
+    private var statusInputs: String {
+        settings.trackedStatusServiceIDs.sorted().joined(separator: ",")
+    }
+
+    private func performStatusRefresh() async {
+        let inputs = statusInputs
+        lastStatusInputs = inputs
+        // Re-arm the poll after every check (10 min, 3 min while an incident is active).
+        defer { scheduleStatusTimer() }
+
+        let services = settings.trackedStatusServices
+        guard !services.isEmpty else {
+            if status != nil || statusError != nil {
+                status = nil
+                statusError = nil
+                saveSnapshot()
+            }
+            return
+        }
+        do {
+            let snapshot = try await statusClient.fetch(services: services)
+            guard inputs == statusInputs, !Task.isCancelled else { return }
+            let previous = status
+            status = snapshot
+            statusError = nil
+            notifications.evaluateStatus(previous: previous, current: snapshot)
+            saveSnapshot()
+        } catch {
+            guard inputs == statusInputs, !Task.isCancelled else { return }
+            statusError = Self.usageError(from: error).errorDescription ?? "Couldn't check Google's status pages."
+        }
+    }
+
+    // MARK: - Timers, wake, settings
+
+    private func scheduleUsageTimer(minutes: Int) {
+        usageTimer?.invalidate()
+        usageTimer = nil
+        guard isStarted else { return }
+        let interval = TimeInterval(max(1, minutes) * 60)
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.usageTimerFired() }
+        }
+        timer.tolerance = min(30, interval / 10)
+        RunLoop.main.add(timer, forMode: .common)
+        usageTimer = timer
+    }
+
+    private func usageTimerFired() {
+        let now = Date()
+        if geminiLane.isDue(minInterval: Timing.minRefreshInterval, now: now) {
+            startGeminiRefresh(rerunIfBusy: false)
+        }
+        if antigravityLane.isDue(minInterval: Timing.antigravityMinInterval, now: now) {
+            startAntigravityRefresh(rerunIfBusy: false)
+        }
+    }
+
+    private func scheduleStatusTimer() {
+        statusTimer?.invalidate()
+        statusTimer = nil
+        guard isStarted else { return }
+        let incidentActive = !(status?.incidents.isEmpty ?? true)
+        let interval = incidentActive ? Timing.statusIncidentInterval : Timing.statusInterval
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.statusTimerFired() }
+        }
+        timer.tolerance = 15
+        RunLoop.main.add(timer, forMode: .common)
+        statusTimer = timer
+    }
+
+    private func statusTimerFired() {
+        statusTimer = nil
+        // The refresh re-arms the timer when it finishes.
+        startStatusRefresh(rerunIfBusy: false)
+    }
+
+    private func observeWake() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.systemDidWake() }
+        }
+    }
+
+    private func systemDidWake() {
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = Task { [weak self] in
+            // Give Wi-Fi a moment to come back.
+            try? await Task.sleep(for: Timing.wakeDelay)
+            guard !Task.isCancelled else { return }
+            self?.refreshAll(force: false)
+        }
+    }
+
+    private func observeSettings() {
+        // @Published emits before the property changes: use the emitted value, or debounce.
+        settings.$refreshIntervalMinutes
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] minutes in self?.scheduleUsageTimer(minutes: minutes) }
+            .store(in: &cancellables)
+
+        Publishers.MergeMany(
+            settings.$credentialSource.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$browserProfileID.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$accountIndex.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            settings.$geminiAppEnabled.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        )
+        .debounce(for: .milliseconds(300), scheduler: DispatchQueue.main)
+        .sink { [weak self] _ in self?.geminiSettingsChanged() }
+        .store(in: &cancellables)
+
+        // Debounced longer: the agy path is typed character by character.
+        Publishers.Merge(
+            settings.$antigravityEnabled.dropFirst().map { _ in () },
+            settings.$antigravityPath.dropFirst().map { _ in () }
+        )
+        .debounce(for: .milliseconds(700), scheduler: DispatchQueue.main)
+        .sink { [weak self] _ in self?.antigravitySettingsChanged() }
+        .store(in: &cancellables)
+
+        settings.$trackedStatusServiceIDs
+            .dropFirst()
+            .debounce(for: .milliseconds(500), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.statusSettingsChanged() }
+            .store(in: &cancellables)
+    }
+
+    private func geminiSettingsChanged() {
+        guard geminiInputs != lastGeminiInputs else { return }
+        startGeminiRefresh(rerunIfBusy: true)
+    }
+
+    private func antigravitySettingsChanged() {
+        antigravityAvailable = AntigravityClient.locateBinary(customPath: customAntigravityPath) != nil
+        guard antigravityInputs != lastAntigravityInputs else { return }
+        startAntigravityRefresh(rerunIfBusy: true)
+    }
+
+    private func statusSettingsChanged() {
+        guard statusInputs != lastStatusInputs else { return }
+        startStatusRefresh(rerunIfBusy: true)
+    }
+
+    private func updateRefreshingState() {
+        let busy = geminiLane.isRunning || antigravityLane.isRunning || statusLane.isRunning
+        if isRefreshing != busy {
+            isRefreshing = busy
+        }
+    }
+
+    // MARK: - Snapshot cache (no secrets: usage numbers, plan, e-mail, status only)
+
+    private struct CachedSnapshot: Codable {
+        var version: Int
+        var gemini: GeminiAppUsage?
+        /// Which settings produced `gemini` (credential source, account index, browser profile id).
+        var geminiIdentity: String?
+        var geminiEmailCheckedAt: Date?
+        var antigravity: AntigravityUsage?
+        var status: StatusSnapshot?
+        var lastRefresh: Date?
+    }
+
+    private static let snapshotVersion = 1
+
+    /// ~/Library/Application Support/GeminiUsageBar/snapshot.json
+    private static var snapshotURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("GeminiUsageBar", isDirectory: true)
+            .appendingPathComponent("snapshot.json", isDirectory: false)
+    }
+
+    private func restoreSnapshot() {
+        guard let url = Self.snapshotURL,
+              let data = try? Data(contentsOf: url),
+              let cached = try? JSONDecoder().decode(CachedSnapshot.self, from: data),
+              cached.version == Self.snapshotVersion else {
+            return
+        }
+        // Only show cached Gemini numbers if they belong to the currently configured credentials.
+        if settings.geminiAppEnabled, let usage = cached.gemini, cached.geminiIdentity == geminiInputs {
+            gemini = usage
+            geminiIdentity = cached.geminiIdentity
+            geminiEmailCheckedAt = cached.geminiEmailCheckedAt
+        }
+        if settings.antigravityEnabled {
+            antigravity = cached.antigravity
+        }
+        if !settings.trackedStatusServiceIDs.isEmpty {
+            status = cached.status
+        }
+        lastRefresh = cached.lastRefresh
+    }
+
+    /// Only the started (app) store persists: previews and CLI runs must never clobber the cache.
+    private func saveSnapshot() {
+        guard isStarted, let url = Self.snapshotURL else { return }
+        let snapshot = CachedSnapshot(
+            version: Self.snapshotVersion,
+            gemini: gemini,
+            geminiIdentity: gemini == nil ? nil : geminiIdentity,
+            geminiEmailCheckedAt: gemini == nil ? nil : geminiEmailCheckedAt,
+            antigravity: antigravity,
+            status: status,
+            lastRefresh: lastRefresh
+        )
+        do {
+            let data = try JSONEncoder().encode(snapshot)
+            try Self.writePrivateFile(data, to: url)
+        } catch {
+            // Best-effort cache; the next successful refresh tries again.
+        }
+    }
+
+    /// Atomic write with mode 0600 from the start: exclusive temp file in the same directory, then rename.
+    nonisolated static func writePrivateFile(_ data: Data, to url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let tempPath = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
+        let fd = open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var renamed = false
+        defer {
+            if !renamed { unlink(tempPath) }
+        }
+        let wroteAll = data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> Bool in
+            guard var pointer = buffer.baseAddress else { return true }
+            var remaining = buffer.count
+            while remaining > 0 {
+                let written = write(fd, pointer, remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                pointer += written
+                remaining -= written
+            }
+            return true
+        }
+        let closed = close(fd) == 0
+        guard wroteAll, closed else { throw POSIXError(.EIO) }
+        guard rename(tempPath, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        renamed = true
+    }
+
+    // MARK: - Helpers
+
+    private static func usageError(from error: Error) -> UsageError {
+        if let usageError = error as? UsageError { return usageError }
+        if let urlError = error as? URLError { return .network(urlError.localizedDescription) }
+        return .other(error.localizedDescription)
+    }
+
+    private static func isSignedOut(_ result: Result<GeminiAppUsage, UsageError>) -> Bool {
+        if case .failure(.signedOut) = result { return true }
+        return false
+    }
+}
+
+// MARK: - Refresh lane
+
+/// Serializes the refreshes of one source: never two fetches at once. Callers that changed the
+/// inputs while a fetch runs (`rerunIfBusy`) get one more pass right after it; others just join it.
+@MainActor
+private final class RefreshLane {
+    private(set) var task: Task<Void, Never>?
+    /// When the latest pass started (min-interval guards).
+    private(set) var lastStarted: Date?
+    private var rerunRequested = false
+    private let onStateChange: @MainActor () -> Void
+
+    init(onStateChange: @escaping @MainActor () -> Void) {
+        self.onStateChange = onStateChange
+    }
+
+    var isRunning: Bool { task != nil }
+
+    func isDue(minInterval: TimeInterval, now: Date) -> Bool {
+        guard let lastStarted else { return true }
+        return now.timeIntervalSince(lastStarted) >= minInterval
+    }
+
+    @discardableResult
+    func run(rerunIfBusy: Bool, _ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        if let task {
+            if rerunIfBusy { rerunRequested = true }
+            return task
+        }
+        let task = Task { @MainActor [weak self] in
+            repeat {
+                self?.rerunRequested = false
+                self?.lastStarted = Date()
+                await operation()
+            } while self?.rerunRequested == true && !Task.isCancelled
+            self?.task = nil
+            self?.onStateChange()
+        }
+        self.task = task
+        onStateChange()
+        return task
+    }
+
+    func cancel() {
+        task?.cancel()
     }
 }
