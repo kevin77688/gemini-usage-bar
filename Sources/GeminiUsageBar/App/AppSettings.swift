@@ -50,6 +50,16 @@ final class AppSettings: ObservableObject {
             case .antigravity: return "Antigravity"
             }
         }
+
+        /// The same choice for `StoreRules.menuBarFraction`.
+        var storeRule: StoreRules.MenuBarMetric {
+            switch self {
+            case .fiveHour: return .fiveHour
+            case .weekly: return .weekly
+            case .highest: return .highest
+            case .antigravity: return .antigravity
+            }
+        }
     }
 
     enum MenuBarStyle: String, CaseIterable, Identifiable {

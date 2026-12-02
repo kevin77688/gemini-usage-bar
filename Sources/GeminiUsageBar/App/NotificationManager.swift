@@ -17,6 +17,9 @@ final class NotificationManager: NSObject {
     private static let incidentMemoryKey = "notification_incident_ids_v1"
     /// Credential identity (see `UsageStore`) whose usage the "gemini.*" window memory describes.
     private static let geminiOwnerKey = "notification_gemini_owner_v1"
+    /// Other accounts' "gemini.*" window memory, most recently used first (`NotificationOwnerMemory`).
+    /// Owners are credential identities: setting values, never secrets.
+    private static let parkedGeminiMemoryKey = "notification_gemini_parked_v1"
 
     private let defaults: UserDefaults = .standard
     private var authorizationRequested = false
@@ -80,6 +83,8 @@ final class NotificationManager: NSObject {
                     thread: "usage"
                 )
             case let .limitReset(window, percent):
+                // The window's "at 90%" banner is out of date now, whether or not this one is posted.
+                withdraw(id: "usage.\(window.id)")
                 guard settings.resetNotificationsEnabled else { continue }
                 // Own identifier: a threshold banner of the same pass must not replace it.
                 post(
@@ -145,35 +150,60 @@ final class NotificationManager: NSObject {
 
     // MARK: - Memory
 
-    /// Ties the Gemini app windows' memory to `owner`, the credential identity (source, account
-    /// index, browser profile) that produced the usage about to be evaluated. Memory of another
-    /// owner is dropped silently (no events) instead of being compared with these numbers.
+    /// Makes `owner`, the credential identity (source, account index, browser profile) that
+    /// produced the usage about to be evaluated, the owner of the Gemini app windows' memory: the
+    /// previous owner's memory is set aside (the last `NotificationOwnerMemory.defaultLimit`
+    /// accounts are kept) and `owner`'s own comes back, silently. So one account's usage is never
+    /// compared with another's, and returning to an account doesn't repeat its alerts.
     /// Call before `evaluate` with the Gemini app windows.
     func bindGeminiWindows(to owner: String) {
-        let storedOwner = defaults.string(forKey: Self.geminiOwnerKey)
-        guard storedOwner != owner else { return }
-        let memory = loadWindowMemory()
-        let bound = NotificationRules.bindMemory(
-            memory,
-            windowPrefix: NotificationRules.geminiWindowPrefix,
-            storedOwner: storedOwner,
-            owner: owner
-        )
-        if bound != memory {
-            saveWindowMemory(bound)
-        }
-        defaults.set(owner, forKey: Self.geminiOwnerKey)
+        let state = loadOwnerState()
+        let bound = NotificationOwnerMemory.bind(state, to: owner, windowPrefix: NotificationRules.geminiWindowPrefix)
+        saveOwnerState(bound, replacing: state)
     }
 
-    /// Forgets the Gemini app windows' memory and its owner, silently: the credentials were
-    /// replaced or removed, and the next session may be another account under the same settings.
-    func forgetGeminiWindows() {
-        let memory = loadWindowMemory()
-        let kept = NotificationRules.forgetMemory(memory, windowPrefix: NotificationRules.geminiWindowPrefix)
-        if kept != memory {
-            saveWindowMemory(kept)
+    /// Forgets the Gemini app windows' memory of the accounts in `scope`, silently: their
+    /// credentials were replaced or removed, or their session changed, so the next usage under
+    /// the same settings may be another person's.
+    func forgetGeminiWindows(_ scope: NotificationOwnerMemory.Scope = .all) {
+        let state = loadOwnerState()
+        let kept = NotificationOwnerMemory.forget(state, scope: scope, windowPrefix: NotificationRules.geminiWindowPrefix)
+        saveOwnerState(kept, replacing: state)
+    }
+
+    /// The single-owner storage of earlier versions (window memory + owner) is the current owner's
+    /// part as is, so an upgrade keeps it without repeating alerts; nothing is parked yet.
+    private func loadOwnerState() -> NotificationOwnerMemory.State {
+        var parked: [NotificationOwnerMemory.Parked] = []
+        if let data = defaults.data(forKey: Self.parkedGeminiMemoryKey),
+           let decoded = try? JSONDecoder().decode([NotificationOwnerMemory.Parked].self, from: data) {
+            parked = decoded
         }
-        defaults.removeObject(forKey: Self.geminiOwnerKey)
+        return NotificationOwnerMemory.State(
+            memory: loadWindowMemory(),
+            owner: defaults.string(forKey: Self.geminiOwnerKey),
+            parked: parked
+        )
+    }
+
+    private func saveOwnerState(_ state: NotificationOwnerMemory.State, replacing previous: NotificationOwnerMemory.State) {
+        if state.memory != previous.memory {
+            saveWindowMemory(state.memory)
+        }
+        if state.owner != previous.owner {
+            if let owner = state.owner {
+                defaults.set(owner, forKey: Self.geminiOwnerKey)
+            } else {
+                defaults.removeObject(forKey: Self.geminiOwnerKey)
+            }
+        }
+        if state.parked != previous.parked {
+            if state.parked.isEmpty {
+                defaults.removeObject(forKey: Self.parkedGeminiMemoryKey)
+            } else if let data = try? JSONEncoder().encode(state.parked) {
+                defaults.set(data, forKey: Self.parkedGeminiMemoryKey)
+            }
+        }
     }
 
     private func loadWindowMemory() -> [String: NotificationRules.WindowMemory] {
@@ -201,6 +231,13 @@ final class NotificationManager: NSObject {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         return center
+    }
+
+    /// Removes a delivered (or still pending) notification from Notification Center.
+    private func withdraw(id: String) {
+        guard let center else { return }
+        center.removePendingNotificationRequests(withIdentifiers: [id])
+        center.removeDeliveredNotifications(withIdentifiers: [id])
     }
 
     private func post(id: String, title: String, body: String, url: URL?, thread: String) {

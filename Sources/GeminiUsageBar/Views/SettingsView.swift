@@ -252,9 +252,10 @@ struct SettingsView: View {
             )
             SettingsToggle(
                 title: "Antigravity",
+                // An agy that was found but can't be used says why (e.g. an Intel-only build).
                 subtitle: store.antigravityAvailable
                     ? "Per-model-group quotas from the agy CLI"
-                    : "Needs the agy CLI — auto-detected, or set its path",
+                    : store.antigravityUnusableReason ?? "Needs the agy CLI — auto-detected, or set its path",
                 isOn: Binding(get: { settings.antigravityEnabled }, set: { isOn in
                     settings.antigravityEnabled = isOn
                     if isOn { Task { await store.refreshAntigravity() } }

@@ -23,6 +23,10 @@ final class UsageStore: ObservableObject {
     @Published private(set) var hasManualCookie = false
     /// True once `agy` was located (controls whether the Antigravity section is offered).
     @Published private(set) var antigravityAvailable = false
+    /// Why the agy that was found can't be used (e.g. an Intel-only build that would need Rosetta).
+    /// Unlike a plain "not found", this keeps the Antigravity section up with an auto-detected
+    /// path, and Settings shows it.
+    @Published private(set) var antigravityUnusableReason: String?
 
     let settings: AppSettings
     let webSession: WebSessionManager
@@ -39,11 +43,8 @@ final class UsageStore: ObservableObject {
         static let statusInterval: TimeInterval = 10 * 60
         static let statusIncidentInterval: TimeInterval = 3 * 60
         static let wakeDelay: Duration = .seconds(5)
-        static let emailLookupInterval: TimeInterval = 6 * 60 * 60
         /// After a failed web-session recovery, don't reload the hidden page on every refresh.
         static let webRecoveryBackoff: TimeInterval = 15 * 60
-        /// How long after a window's reset time its new numbers are fetched.
-        static let resetRefreshDelay: TimeInterval = 30
     }
 
     // MARK: Private state
@@ -51,8 +52,10 @@ final class UsageStore: ObservableObject {
     private var isStarted = false
     private var usageTimer: Timer?
     private var statusTimer: Timer?
-    /// One-shot: fires shortly after the earliest known window reset.
+    /// One-shot: fires at the earliest known window reset.
     private var resetTimer: Timer?
+    /// The refresh that follows a reset by `StoreRules.resetRefreshDelay`.
+    private var resetRefreshTask: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
     private var wakeRefreshTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
@@ -68,17 +71,23 @@ final class UsageStore: ObservableObject {
 
     /// Bumped when credentials are replaced or removed; results of older fetches are dropped.
     private var geminiEpoch = 0
-    /// Inputs each source's latest fetch started with (settings observers skip no-op changes).
-    private var lastGeminiInputs: String?
-    private var lastAntigravityInputs: String?
-    private var lastStatusInputs: String?
+    /// Inputs each source's latest pass started with, and whether its result was dropped
+    /// (settings observers skip no-op changes, but never a change back to a dropped pass's inputs).
+    private var geminiPasses = StoreRules.RefreshInputs()
+    private var antigravityPasses = StoreRules.RefreshInputs()
+    private var statusPasses = StoreRules.RefreshInputs()
     /// `geminiInputs` that produced `gemini`, so numbers/e-mail of another account are never shown.
     private var geminiIdentity: String?
     /// `CookieHeaderBuilder.sessionFingerprint` of the session behind `gemini` ("" when it had no
     /// session cookie, nil when unknown). Tells when the browser switched Google accounts under the
-    /// same settings. Memory only: never persisted or logged.
+    /// same settings, so the e-mail on screen may be another account's. Memory only: never
+    /// persisted or logged.
     private var geminiSessionFingerprint: String?
-    private var geminiEmailCheckedAt: Date?
+    /// The latest session fingerprint seen per credential (`StoreRules.credential(ofIdentity:)`:
+    /// all account indexes of a credential share its session cookies). A change means the
+    /// notification memory of that credential's accounts may describe someone else. Memory only.
+    private var credentialFingerprints: [String: String] = [:]
+    private var geminiEmailLookup = StoreRules.EmailLookup()
     private var webRecoveryBlockedUntil: Date?
 
     private var profilesTask: Task<[BrowserProfile], Never>?
@@ -123,6 +132,8 @@ final class UsageStore: ObservableObject {
         statusTimer = nil
         resetTimer?.invalidate()
         resetTimer = nil
+        resetRefreshTask?.cancel()
+        resetRefreshTask = nil
         wakeRefreshTask?.cancel()
         wakeRefreshTask = nil
         if let wakeObserver {
@@ -174,7 +185,7 @@ final class UsageStore: ObservableObject {
         }
         try KeychainStore.save(header, account: Self.manualCookieAccount)
         hasManualCookie = true
-        credentialsReplaced()
+        credentialsReplaced([.manual])
         settings.credentialSource = .manual
         startGeminiRefresh(rerunIfBusy: true)
     }
@@ -183,7 +194,7 @@ final class UsageStore: ObservableObject {
         KeychainStore.delete(account: Self.manualCookieAccount)
         hasManualCookie = false
         guard settings.credentialSource == .manual else { return }
-        credentialsReplaced()
+        credentialsReplaced([.manual])
         settings.credentialSource = .none
         startGeminiRefresh(rerunIfBusy: true)
     }
@@ -210,7 +221,7 @@ final class UsageStore: ObservableObject {
     /// Called after the sign-in window reports success: switches to `.webLogin` and refreshes.
     func didFinishWebLogin(success: Bool) {
         guard success else { return }
-        credentialsReplaced()
+        credentialsReplaced([.webLogin])
         settings.credentialSource = .webLogin
         startGeminiRefresh(rerunIfBusy: true)
     }
@@ -219,7 +230,7 @@ final class UsageStore: ObservableObject {
     /// source to `.none`.
     func signOut() async {
         // Synchronous part first, so no refresh can pick up the old credentials meanwhile.
-        credentialsReplaced()
+        credentialsReplaced(Set(AppSettings.CredentialSource.allCases))
         clearManualCookie()
         settings.credentialSource = .none
         // The browser choice too: picking "Browser" again must not silently re-import its cookies.
@@ -233,35 +244,17 @@ final class UsageStore: ObservableObject {
     // MARK: Derived values
 
     /// Fraction shown in the menu bar according to `settings.menuBarMetric` (nil = unknown).
-    var menuBarFraction: Double? {
-        let now = Date()
-        // A window whose reset time has passed no longer has that usage: unknown until refreshed.
-        func live(_ window: UsageWindow?) -> UsageWindow? {
-            guard let window else { return nil }
-            if let resetsAt = window.resetsAt, resetsAt <= now { return nil }
-            return window
-        }
-        // Gemini app numbers when that source is on and has data, otherwise Antigravity's.
-        let geminiUsage = settings.geminiAppEnabled ? gemini : nil
-        let antigravityWindows = settings.antigravityEnabled && antigravityAvailable
-            ? (antigravity?.windows ?? []).compactMap(live)
-            : []
-        func highest(_ windows: [UsageWindow]) -> Double? {
-            windows.compactMap(\.usedFraction).max()
-        }
-        switch settings.menuBarMetric {
-        case .fiveHour:
-            if let geminiUsage { return live(geminiUsage.fiveHour)?.usedFraction }
-            return highest(antigravityWindows.filter { $0.kind == .fiveHour })
-        case .weekly:
-            if let geminiUsage { return live(geminiUsage.weekly)?.usedFraction }
-            return highest(antigravityWindows.filter { $0.kind == .weekly })
-        case .highest:
-            if let geminiUsage { return highest(geminiUsage.windows.compactMap(live)) }
-            return highest(antigravityWindows)
-        case .antigravity:
-            return highest(antigravityWindows)
-        }
+    var menuBarFraction: Double? { menuBarFraction(at: Date()) }
+
+    /// `menuBarFraction` at `now`: Gemini app numbers when that source is on and has data,
+    /// otherwise Antigravity's (only while agy is found). Windows that have reset don't count.
+    func menuBarFraction(at now: Date) -> Double? {
+        StoreRules.menuBarFraction(
+            metric: settings.menuBarMetric.storeRule,
+            gemini: settings.geminiAppEnabled ? gemini : nil,
+            antigravityWindows: settings.antigravityEnabled && antigravityAvailable ? (antigravity?.windows ?? []) : [],
+            now: now
+        )
     }
 
     var menuBarLevel: UsageLevel { UsageLevel.level(for: menuBarFraction) }
@@ -288,6 +281,7 @@ final class UsageStore: ObservableObject {
         self.status = status
         self.lastRefresh = lastRefresh
         self.antigravityAvailable = antigravity != nil || antigravityError != nil
+        self.antigravityUnusableReason = nil
     }
 
     // MARK: - Gemini app
@@ -301,17 +295,17 @@ final class UsageStore: ObservableObject {
 
     /// Settings that decide which account/credentials the Gemini numbers belong to.
     private var geminiInputs: String {
-        "\(settings.geminiAppEnabled ? "on" : "off")|\(geminiCredentialIdentity)"
+        StoreRules.geminiInputs(enabled: settings.geminiAppEnabled, identity: geminiCredentialIdentity)
     }
 
     /// Credential source, account index and browser profile: `geminiInputs` without the on/off
     /// flag. Owner of the Gemini notification memory (turning the source off and on again keeps it).
     private var geminiCredentialIdentity: String {
-        var parts = [settings.credentialSource.rawValue, String(settings.accountIndex)]
-        if settings.credentialSource == .browser {
-            parts.append(settings.browserProfileID ?? "")
-        }
-        return parts.joined(separator: "|")
+        StoreRules.geminiCredentialIdentity(
+            source: settings.credentialSource.rawValue,
+            accountIndex: settings.accountIndex,
+            browserProfileID: settings.credentialSource == .browser ? settings.browserProfileID ?? "" : nil
+        )
     }
 
     /// False once credentials/settings changed under a running fetch (its result must be dropped).
@@ -319,11 +313,21 @@ final class UsageStore: ObservableObject {
         epoch == geminiEpoch && inputs == geminiInputs && !Task.isCancelled
     }
 
+    /// `isCurrentGemini`, recording a dropped result: a settings change back to `inputs` must
+    /// still queue a pass (the change that dropped it may be undone within the debounce).
+    private func keepsGeminiResult(epoch: Int, inputs: String) -> Bool {
+        guard isCurrentGemini(epoch: epoch, inputs: inputs) else {
+            geminiPasses.passDropped()
+            return false
+        }
+        return true
+    }
+
     private func performGeminiRefresh() async {
         let epoch = geminiEpoch
         let inputs = geminiInputs
-        let inputsChanged = lastGeminiInputs != nil && lastGeminiInputs != inputs
-        lastGeminiInputs = inputs
+        let identity = geminiCredentialIdentity
+        let inputsChanged = geminiPasses.passStarted(with: inputs)
 
         guard settings.geminiAppEnabled else {
             if gemini != nil || geminiError != nil || geminiIdentity != nil {
@@ -348,25 +352,25 @@ final class UsageStore: ObservableObject {
         do {
             credentials = try await resolveCredentials(source: source, accountIndex: accountIndex, usageURL: usageURL)
         } catch {
-            guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+            guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
             geminiError = Self.usageError(from: error)
             return
         }
-        guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+        guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
 
         var result = await fetchGemini(with: credentials)
         // Credentials replaced or settings changed while the request ran: drop the result, success
         // or failure (the pass queued by that change fetches the current account).
-        guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+        guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
         if source == .webLogin, Self.isSignedOut(result), webRecoveryAllowed {
             // Google may only want fresher short-lived cookies: let the page rotate them, retry once.
             let recovered = await webSession.refreshSession(accountIndex: accountIndex)
-            guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+            guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
             if recovered, let header = await webSession.cookieHeader(for: usageURL) {
-                guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+                guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
                 credentials = GeminiCredentials(cookieHeader: header, userAgent: WebSessionManager.safariUserAgent, accountIndex: accountIndex)
                 result = await fetchGemini(with: credentials)
-                guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+                guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
             }
             if case .success = result {
                 webRecoveryBlockedUntil = nil
@@ -375,7 +379,7 @@ final class UsageStore: ObservableObject {
             }
         }
         // Also after the recovery's last await (a nil cookie header skips the check above).
-        guard isCurrentGemini(epoch: epoch, inputs: inputs) else { return }
+        guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
 
         switch result {
         case .failure(let error):
@@ -383,52 +387,54 @@ final class UsageStore: ObservableObject {
             geminiError = error
         case .success(var usage):
             let now = Date()
-            // A browser profile can switch Google accounts under the same settings; the session
-            // cookie tells. nil before = first refresh since launch (or since the data was cleared).
-            let previousFingerprint = geminiSessionFingerprint
             let fingerprint = CookieHeaderBuilder.sessionFingerprint(credentials.cookieHeader) ?? ""
-            let sameSession = previousFingerprint == fingerprint
+            // Compared with the session behind the data on screen; none known yet = the first
+            // result since launch or since that data was cleared (a restored e-mail stays until a
+            // lookup answers).
+            let session = StoreRules.sessionChange(previous: geminiSessionFingerprint, current: fingerprint)
             geminiSessionFingerprint = fingerprint
-            var shouldLookUpEmail = false
-            if usage.accountEmail != nil {
-                geminiEmailCheckedAt = now
-            } else if sameSession {
+            let emailPlan = StoreRules.planEmail(
+                usageHasEmail: usage.accountEmail != nil,
+                session: session,
+                lookup: geminiEmailLookup,
+                now: now
+            )
+            geminiEmailLookup = emailPlan.lookup
+            if emailPlan.keepsShownEmail {
                 usage.accountEmail = gemini?.accountEmail
-                if geminiEmailCheckedAt.map({ now.timeIntervalSince($0) >= Timing.emailLookupInterval }) ?? true {
-                    geminiEmailCheckedAt = now
-                    shouldLookUpEmail = true
-                }
-            } else {
-                // Another session, or the first since launch: the e-mail shown so far may belong to
-                // another account. Don't carry it over; look the current one up now.
-                geminiEmailCheckedAt = now
-                shouldLookUpEmail = true
             }
-            if previousFingerprint != nil, !sameSession {
-                // Another session under the same settings may be another account: never compare
-                // its usage with the previous session's notification memory.
-                notifications.forgetGeminiWindows()
+            // A browser profile can switch Google accounts under the same settings; its session
+            // cookie tells. Then none of that credential's accounts may be compared with their
+            // notification memory any more.
+            let credential = StoreRules.credential(ofIdentity: identity)
+            if let known = credentialFingerprints[credential], known != fingerprint {
+                notifications.forgetGeminiWindows(.credential(ofIdentity: identity))
             }
+            credentialFingerprints[credential] = fingerprint
             gemini = usage
             geminiIdentity = inputs
             geminiError = nil
             lastRefresh = now
-            notifications.bindGeminiWindows(to: geminiCredentialIdentity)
+            notifications.bindGeminiWindows(to: identity)
             notifications.evaluate(windows: usage.windows, sourceName: "Gemini app")
             saveSnapshot()
             scheduleResetRefresh()
-            if shouldLookUpEmail {
+            if emailPlan.looksUp {
                 await lookUpAccountEmail(credentials: credentials, epoch: epoch, inputs: inputs)
             }
         }
     }
 
-    /// The GraphQL answer has no e-mail; the /usage HTML does (display only). Errors are ignored.
+    /// The GraphQL answer has no e-mail; the /usage HTML does (display only). A lookup that finds
+    /// none (an error, or a page without it) keeps what is shown and is retried after
+    /// `StoreRules.emailRetryInterval`.
     private func lookUpAccountEmail(credentials: GeminiCredentials, epoch: Int, inputs: String) async {
-        guard let page = try? await geminiClient.fetchUsageFromHTML(credentials: credentials) else { return }
+        let page = try? await geminiClient.fetchUsageFromHTML(credentials: credentials)
+        // Credentials or settings changed meanwhile: the data on screen isn't this lookup's.
         guard isCurrentGemini(epoch: epoch, inputs: inputs), geminiIdentity == inputs, gemini != nil else { return }
-        let email = page.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !email.isEmpty, gemini?.accountEmail != email else { return }
+        let email = page?.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        geminiEmailLookup = StoreRules.emailLookupFinished(found: !email.isEmpty, lookup: geminiEmailLookup, now: Date())
+        guard !email.isEmpty else { return }
         gemini?.accountEmail = email
         saveSnapshot()
     }
@@ -508,13 +514,18 @@ final class UsageStore: ObservableObject {
         return Date() >= until
     }
 
-    /// New or removed credentials: drop in-flight results and the previous session's data.
-    private func credentialsReplaced() {
+    /// New or removed credentials of `sources`: drop in-flight results and the previous session's
+    /// data. A pasted cookie or a new sign-in may be another person even under the same settings,
+    /// so what those sources' accounts were notified about is forgotten too.
+    private func credentialsReplaced(_ sources: Set<AppSettings.CredentialSource>) {
         geminiEpoch &+= 1
         webRecoveryBlockedUntil = nil
         clearGeminiData(error: nil)
-        // A pasted cookie or a new sign-in may be another account even under the same settings.
-        notifications.forgetGeminiWindows()
+        let names = Set(sources.map(\.rawValue))
+        credentialFingerprints = credentialFingerprints.filter {
+            !names.contains(StoreRules.credentialSource(ofIdentity: $0.key))
+        }
+        notifications.forgetGeminiWindows(.sources(names))
     }
 
     private func clearGeminiData(error: UsageError?) {
@@ -523,7 +534,7 @@ final class UsageStore: ObservableObject {
         geminiError = error
         geminiIdentity = nil
         geminiSessionFingerprint = nil
-        geminiEmailCheckedAt = nil
+        geminiEmailLookup = StoreRules.EmailLookup()
         if hadData {
             saveSnapshot()
         }
@@ -563,11 +574,21 @@ final class UsageStore: ObservableObject {
         "\(settings.antigravityEnabled ? "on" : "off")|\(customAntigravityPath ?? "")"
     }
 
+    /// False once the settings changed under a running fetch, recording the dropped result.
+    private func keepsAntigravityResult(inputs: String) -> Bool {
+        guard inputs == antigravityInputs, !Task.isCancelled else {
+            antigravityPasses.passDropped()
+            return false
+        }
+        return true
+    }
+
     private func performAntigravityRefresh() async {
         let inputs = antigravityInputs
-        lastAntigravityInputs = inputs
+        antigravityPasses.passStarted(with: inputs)
 
         guard settings.antigravityEnabled else {
+            antigravityUnusableReason = nil
             if antigravity != nil || antigravityError != nil {
                 antigravity = nil
                 antigravityError = nil
@@ -576,23 +597,17 @@ final class UsageStore: ObservableObject {
             return
         }
         let customPath = customAntigravityPath
-        var lookupError: UsageError?
         do {
             _ = try AntigravityClient.resolveBinary(customPath: customPath)
         } catch {
-            lookupError = error as? UsageError ?? .toolMissing(AntigravityClient.missingBinaryMessage)
-        }
-        if let lookupError {
+            // Keeps resolveBinary's specific text (an Intel-only agy that would need Rosetta), which
+            // the popover and Settings show; otherwise says where we looked.
+            let failure = StoreRules.agyLookupFailure(error, customPath: customPath)
             antigravityAvailable = false
-            // Keep resolveBinary's specific text (e.g. an Intel-only agy that would need Rosetta);
-            // otherwise say where we looked.
-            if case .toolMissing(let message) = lookupError, message != AntigravityClient.missingBinaryMessage {
-                antigravityError = lookupError
-            } else {
-                antigravityError = .toolMissing(customPath.map { "Antigravity CLI not found at \($0)." } ?? "Antigravity CLI (agy) not found.")
-            }
-            // The popover hides the section without agy: its old numbers must not linger in the
-            // menu bar, tooltip or snapshot either. They come back once agy is found again.
+            antigravityError = failure.error
+            antigravityUnusableReason = failure.isSpecific ? failure.error.errorDescription : nil
+            // Numbers from before agy went missing can't be refreshed: they must not linger in the
+            // menu bar, tooltip or snapshot. They come back once agy is found again.
             if antigravity != nil {
                 antigravity = nil
                 saveSnapshot()
@@ -600,10 +615,11 @@ final class UsageStore: ObservableObject {
             return
         }
         antigravityAvailable = true
+        antigravityUnusableReason = nil
 
         do {
             let usage = try await AntigravityClient(customPath: customPath).fetchUsage()
-            guard inputs == antigravityInputs, !Task.isCancelled else { return }
+            guard keepsAntigravityResult(inputs: inputs) else { return }
             antigravity = usage
             antigravityError = nil
             lastRefresh = Date()
@@ -614,7 +630,7 @@ final class UsageStore: ObservableObject {
             saveSnapshot()
             scheduleResetRefresh()
         } catch {
-            guard inputs == antigravityInputs, !Task.isCancelled else { return }
+            guard keepsAntigravityResult(inputs: inputs) else { return }
             antigravityError = Self.usageError(from: error)
         }
     }
@@ -632,9 +648,18 @@ final class UsageStore: ObservableObject {
         settings.trackedStatusServiceIDs.sorted().joined(separator: ",")
     }
 
+    /// False once the tracked services changed under a running fetch, recording the dropped result.
+    private func keepsStatusResult(inputs: String) -> Bool {
+        guard inputs == statusInputs, !Task.isCancelled else {
+            statusPasses.passDropped()
+            return false
+        }
+        return true
+    }
+
     private func performStatusRefresh() async {
         let inputs = statusInputs
-        lastStatusInputs = inputs
+        statusPasses.passStarted(with: inputs)
         // Re-arm the poll after every check (10 min, 3 min while an incident is active).
         defer { scheduleStatusTimer() }
 
@@ -649,7 +674,7 @@ final class UsageStore: ObservableObject {
         }
         do {
             let fetched = try await statusClient.fetch(services: services)
-            guard inputs == statusInputs, !Task.isCancelled else { return }
+            guard keepsStatusResult(inputs: inputs) else { return }
             let previous = status
             // One feed failed: keep the last known incidents of the services it covers (no false
             // "operational", no repeated banner once it loads again) and say what wasn't checked.
@@ -661,7 +686,7 @@ final class UsageStore: ObservableObject {
             notifications.evaluateStatus(previous: previous, current: merged.snapshot)
             saveSnapshot()
         } catch {
-            guard inputs == statusInputs, !Task.isCancelled else { return }
+            guard keepsStatusResult(inputs: inputs) else { return }
             statusError = Self.usageError(from: error).errorDescription ?? "Couldn't check Google's status pages."
         }
     }
@@ -711,29 +736,36 @@ final class UsageStore: ObservableObject {
         startStatusRefresh(rerunIfBusy: false)
     }
 
-    /// Arms a one-shot refresh shortly after the earliest future reset time of the windows on
-    /// screen, so a window's pre-reset usage never lingers until the next interval tick. Re-armed
-    /// after the snapshot is restored and after each successful refresh.
+    /// Arms a one-shot timer for the earliest reset time ahead among the windows on screen. At that
+    /// moment the window stops counting everywhere at once (menu bar, tooltip and popover all use
+    /// `UsageWindow.hasReset`), and its new numbers are fetched `StoreRules.resetRefreshDelay`
+    /// later, so pre-reset usage never lingers until the next interval tick. Re-armed after the
+    /// snapshot is restored and after each successful refresh.
     private func scheduleResetRefresh() {
         resetTimer?.invalidate()
         resetTimer = nil
         guard isStarted else { return }
-        let now = Date()
         let windows = (gemini?.windows ?? []) + (antigravity?.windows ?? [])
-        guard let nextReset = windows.compactMap(\.resetsAt).filter({ $0 > now }).min() else { return }
-        let timer = Timer(fire: nextReset.addingTimeInterval(Timing.resetRefreshDelay), interval: 0, repeats: false) { [weak self] _ in
+        guard let nextReset = StoreRules.nextReset(of: windows, now: Date()) else { return }
+        let timer = Timer(fire: nextReset, interval: 0, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.resetTimerFired() }
         }
-        timer.tolerance = 10
+        // Small: the status item and the popover re-render on this tick, not on their own clocks.
+        timer.tolerance = 1
         RunLoop.main.add(timer, forMode: .common)
         resetTimer = timer
     }
 
     private func resetTimerFired() {
         resetTimer = nil
-        // Re-render first: `menuBarFraction` drops the expired window even if the refresh fails.
+        // Re-render now: the window that just reset stops counting even if the refresh fails.
         objectWillChange.send()
-        refreshAll(force: false)
+        resetRefreshTask?.cancel()
+        resetRefreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(StoreRules.resetRefreshDelay))
+            guard !Task.isCancelled else { return }
+            self?.refreshAll(force: false)
+        }
         // Arms the next reset (the one that just passed is ignored now); a successful refresh re-arms it again.
         scheduleResetRefresh()
     }
@@ -798,18 +830,21 @@ final class UsageStore: ObservableObject {
         if gemini != nil, geminiIdentity != geminiInputs {
             clearGeminiData(error: nil)
         }
-        guard geminiInputs != lastGeminiInputs else { return }
+        guard geminiPasses.needsPass(for: geminiInputs) else { return }
         startGeminiRefresh(rerunIfBusy: true)
     }
 
     private func antigravitySettingsChanged() {
         antigravityAvailable = AntigravityClient.locateBinary(customPath: customAntigravityPath) != nil
-        guard antigravityInputs != lastAntigravityInputs else { return }
+        if antigravityAvailable {
+            antigravityUnusableReason = nil
+        }
+        guard antigravityPasses.needsPass(for: antigravityInputs) else { return }
         startAntigravityRefresh(rerunIfBusy: true)
     }
 
     private func statusSettingsChanged() {
-        guard statusInputs != lastStatusInputs else { return }
+        guard statusPasses.needsPass(for: statusInputs) else { return }
         startStatusRefresh(rerunIfBusy: true)
     }
 
@@ -827,6 +862,7 @@ final class UsageStore: ObservableObject {
         var gemini: GeminiAppUsage?
         /// Which settings produced `gemini` (credential source, account index, browser profile id).
         var geminiIdentity: String?
+        /// When a lookup last found `gemini`'s account e-mail.
         var geminiEmailCheckedAt: Date?
         var antigravity: AntigravityUsage?
         var status: StatusSnapshot?
@@ -850,10 +886,15 @@ final class UsageStore: ObservableObject {
             return
         }
         // Only show cached Gemini numbers if they belong to the currently configured credentials.
-        if settings.geminiAppEnabled, let usage = cached.gemini, cached.geminiIdentity == geminiInputs {
+        if let usage = cached.gemini, StoreRules.restoresGeminiSnapshot(
+            sourceEnabled: settings.geminiAppEnabled,
+            cachedInputs: cached.geminiIdentity,
+            currentInputs: geminiInputs
+        ) {
             gemini = usage
             geminiIdentity = cached.geminiIdentity
-            geminiEmailCheckedAt = cached.geminiEmailCheckedAt
+            // Shown, but unconfirmed: the session behind it isn't known until the first refresh.
+            geminiEmailLookup = StoreRules.EmailLookup(foundAt: cached.geminiEmailCheckedAt)
         }
         // Without agy the popover hides the section, so its old numbers must not reappear elsewhere.
         if settings.antigravityEnabled, antigravityAvailable {
@@ -873,7 +914,7 @@ final class UsageStore: ObservableObject {
             version: Self.snapshotVersion,
             gemini: gemini,
             geminiIdentity: gemini == nil ? nil : geminiIdentity,
-            geminiEmailCheckedAt: gemini == nil ? nil : geminiEmailCheckedAt,
+            geminiEmailCheckedAt: gemini == nil ? nil : geminiEmailLookup.foundAt,
             antigravity: antigravity,
             status: status,
             lastRefresh: lastRefresh

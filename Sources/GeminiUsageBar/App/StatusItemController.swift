@@ -76,8 +76,10 @@ final class StatusItemController: NSObject {
     func updateStatusItem() {
         guard let button = statusItem.button else { return }
 
-        let fraction = store.menuBarFraction
-        let level = store.menuBarLevel
+        // One clock for the number and the tooltip, so both agree on which windows have reset.
+        let now = Date()
+        let fraction = store.menuBarFraction(at: now)
+        let level = UsageLevel.level(for: fraction)
         let severity = store.statusSeverity
         let style = settings.menuBarStyle
         // Unknown usage stays neutral: a green icon would suggest "all good". So does a Gemini
@@ -114,7 +116,7 @@ final class StatusItemController: NSObject {
 
         let label = accessibilityLabel(fraction: fraction, severity: severity)
         button.setAccessibilityLabel(label)
-        button.toolTip = toolTip(fallback: label)
+        button.toolTip = toolTip(fallback: label, now: now)
     }
 
     /// True when the menu bar number comes from the Gemini app (the same choice as
@@ -266,8 +268,7 @@ final class StatusItemController: NSObject {
         return label
     }
 
-    private func toolTip(fallback: String) -> String {
-        let now = Date()
+    private func toolTip(fallback: String, now: Date) -> String {
         var lines: [String] = []
         if settings.geminiAppEnabled {
             let error = store.geminiError.map {
@@ -276,8 +277,9 @@ final class StatusItemController: NSObject {
             if let gemini = store.gemini {
                 let parts = [("5-hour", gemini.fiveHour), ("weekly", gemini.weekly)].compactMap { name, window -> String? in
                     guard let window else { return nil }
-                    // Numbers from before a reset that has since happened don't count any more.
-                    if window.isAwaitingDataAfterReset(now: now) { return "\(name) reset" }
+                    // Numbers from before a reset that has since happened don't count any more (the
+                    // menu bar drops them at the same moment).
+                    if window.hasReset(now: now) { return "\(name) reset" }
                     guard let percent = window.usedPercent else { return nil }
                     return "\(name) \(percent)%"
                 }
@@ -299,7 +301,7 @@ final class StatusItemController: NSObject {
         if let antigravity = store.antigravity, settings.antigravityEnabled, store.antigravityAvailable {
             let parts = antigravity.groups.compactMap { group -> String? in
                 let used = group.windows
-                    .filter { !$0.isAwaitingDataAfterReset(now: now) }
+                    .filter { !$0.hasReset(now: now) }
                     .compactMap(\.usedFraction)
                     .max()
                 return used.map { "\(group.shortName) \(Int(($0 * 100).rounded()))%" }

@@ -11,6 +11,8 @@ struct AntigravitySectionView: View {
     let now: Date
     /// The agy path in Settings is set (rather than auto-detected).
     var hasCustomPath = false
+    /// An agy was found but can't be used (an Intel-only build): the error already says what to install.
+    var agyIsUnusable = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -25,7 +27,9 @@ struct AntigravitySectionView: View {
                     if case .toolMissing = error {
                         Text(hasCustomPath
                              ? "Check the agy path in Settings → Sources, or clear it to auto-detect."
-                             : "Install Antigravity, or set the agy path in Settings → Sources.")
+                             : agyIsUnusable
+                                ? "Or set the path of an Apple silicon agy in Settings → Sources."
+                                : "Install Antigravity, or set the agy path in Settings → Sources.")
                             .font(.system(size: 10))
                             .foregroundStyle(Color.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)

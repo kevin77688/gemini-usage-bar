@@ -15,61 +15,30 @@ enum CommandLineInterface {
     @MainActor
     static func runIfRequested(arguments: [String]) -> Int32? {
         let args = Array(arguments.dropFirst())
-        // Single-dash arguments (Finder's `-psn_…`, `-NSDocumentRevisionsDebugMode YES`,
-        // `-AppleLanguages …`) launch the app; every "--" argument has to be one of ours.
-        if args.contains("--help") || args.contains("-h") {
+        // Which option may go with which is decided in CommandLineRules (checked there): a
+        // modifier with another action (`--render-icons x.png --state data`), two actions or an
+        // unknown option exits 2 rather than being ignored.
+        switch CommandLineRules.request(for: args) {
+        case .help:
             print(helpText)
             return ExitCode.success
-        }
-        if let unknown = args.first(where: { $0.hasPrefix("--") && !knownOptions.contains(optionName($0)) }) {
-            printError("Unknown option \(optionName(unknown)). Run --help for usage.")
+        case .launch:
+            return nil
+        case .invalid(let message):
+            printError(message)
             return ExitCode.usage
-        }
-        if args.contains("--version") {
+        case .run(.version):
             print("GeminiUsageBar \(AppInfo.version) (\(AppInfo.build))")
             return ExitCode.success
-        }
-        if hasFlag("--render-preview", in: args) {
+        case .run(.renderPreview):
             return renderPreview(args)
-        }
-        if hasFlag("--render-icons", in: args) {
+        case .run(.renderIcons):
             return renderMenuBarIcons(args)
-        }
-        if hasFlag("--diagnose", in: args) {
+        case .run(.diagnose):
             return diagnose(args)
-        }
-        if args.contains("--list-browsers") {
+        case .run(.listBrowsers):
             return listBrowsers()
         }
-        // Every action has returned by now, so a "--" argument left over is a modifier without its
-        // action (`--state incident` alone) or a malformed action (`--version=1`). Exit instead of
-        // starting the menu bar app, which a script would wait on forever.
-        if let stray = args.first(where: { $0.hasPrefix("--") }) {
-            let name = optionName(stray)
-            if let actions = modifierActions[name] {
-                printError("\(name) only works with \(actions). Run --help for usage.")
-            } else {
-                printError("Unexpected argument \(stray). Run --help for usage.")
-            }
-            return ExitCode.usage
-        }
-        return nil
-    }
-
-    /// Every "--" option the CLI understands (also in the `--flag=value` form).
-    private static let knownOptions = Set([
-        "--help", "--version", "--render-preview", "--render-icons", "--diagnose", "--list-browsers",
-    ]).union(modifierActions.keys)
-
-    /// Options that only modify an action, with the actions they belong to.
-    private static let modifierActions: [String: String] = [
-        "--state": "--render-preview",
-        "--dark": "--render-preview or --render-icons",
-    ]
-
-    /// "--state" for "--state=error".
-    private static func optionName(_ argument: String) -> String {
-        String(argument.prefix { $0 != "=" })
     }
 
     enum ExitCode {
@@ -110,20 +79,8 @@ enum CommandLineInterface {
         args.contains { $0 == flag || $0.hasPrefix(flag + "=") }
     }
 
-    /// The value of `--flag value` or `--flag=value`; nil when the flag is absent or has no value.
     private static func value(of flag: String, in args: [String]) -> String? {
-        for (index, arg) in args.enumerated() {
-            if arg.hasPrefix(flag + "=") {
-                let value = String(arg.dropFirst(flag.count + 1))
-                return value.isEmpty ? nil : value
-            }
-            if arg == flag {
-                let next = index + 1
-                guard next < args.count, !args[next].hasPrefix("-") else { return nil }
-                return args[next]
-            }
-        }
-        return nil
+        CommandLineRules.value(of: flag, in: args)
     }
 
     private static func printError(_ message: String) {
@@ -479,11 +436,6 @@ private struct Diagnostics {
         return parts.joined(separator: " · ")
     }
 
-    private func maskedEmail(_ email: String) -> String {
-        guard let at = email.firstIndex(of: "@"), let first = email.first else { return "(hidden)" }
-        return "\(first)•••\(email[at...])"
-    }
-
     // MARK: Sections
 
     private func printSettings() {
@@ -604,7 +556,7 @@ private struct Diagnostics {
             line("canSeeUsageLimits", canSee ? "yes" : "no")
         }
         if let email = usage.accountEmail {
-            line("Account", maskedEmail(email))
+            line("Account", CommandLineRules.maskedEmail(email))
         }
     }
 

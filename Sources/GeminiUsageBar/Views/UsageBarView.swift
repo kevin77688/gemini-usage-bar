@@ -32,18 +32,6 @@ struct PaceMarker: Equatable {
     }
 }
 
-extension UsageWindow {
-    /// Right after the reset time "Resetting…" is fair: the next refresh brings the new numbers.
-    static let resetGracePeriod: TimeInterval = 2 * 60
-
-    /// True once `resetsAt` is more than `resetGracePeriod` in the past: the numbers are from before
-    /// the reset and no refresh has replaced them yet (e.g. the session expired, or the Mac slept).
-    func isAwaitingDataAfterReset(now: Date) -> Bool {
-        guard let resetsAt else { return false }
-        return now.timeIntervalSince(resetsAt) > Self.resetGracePeriod
-    }
-}
-
 /// Deterministic capsule bar. Not a ProgressView: the native linear one ignores `.tint()` in light
 /// and vibrant rendering and falls back to accent blue.
 struct UsageBarView: View {
@@ -108,9 +96,10 @@ struct UsageWindowRow: View {
     let showCredits: Bool
     let now: Date
 
-    /// The numbers are from before a reset that has since happened: say so, and drop the usage colour.
+    /// The numbers are from before a reset that has since happened: drop the usage colour, as the
+    /// menu bar drops the number (`UsageWindow.hasReset`, one rule for both).
     private var isPastReset: Bool {
-        window.isAwaitingDataAfterReset(now: now)
+        window.hasReset(now: now)
     }
 
     var body: some View {
@@ -120,7 +109,8 @@ struct UsageWindowRow: View {
                     .font(.subheadline)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                if isPastReset {
+                // "Resetting…" (from resetDescription) while the reset refresh is due, then this.
+                if window.isAwaitingDataAfterReset(now: now) {
                     Text("Reset — waiting for new data")
                         .font(.caption)
                         .foregroundStyle(Color.secondaryText)
@@ -169,15 +159,20 @@ struct CompactWindowRow: View {
         window.resetsAt == nil && (window.usedFraction ?? 0) == 0
     }
 
-    /// The numbers are from before a reset that has since happened.
+    /// The numbers are from before a reset that has since happened (the menu bar's rule too).
     private var isPastReset: Bool {
+        window.hasReset(now: now)
+    }
+
+    private var isAwaitingData: Bool {
         window.isAwaitingDataAfterReset(now: now)
     }
 
     private var trailingText: String {
         if notStarted { return "Not started" }
         // The full "Reset — waiting for new data" doesn't fit this column; it's in the help tag.
-        if isPastReset { return "Reset — waiting" }
+        if isAwaitingData { return "Reset — waiting" }
+        if isPastReset { return "Resetting…" }
         let percent = UsageFormatting.percentString(window.usedFraction)
         guard let resetsAt = window.resetsAt else { return percent }
         return "\(percent) · \(RelativeTime.shortReset(resetsAt, style: resetStyle, now: now))"
@@ -205,7 +200,7 @@ struct CompactWindowRow: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .frame(width: 84, alignment: .trailing)
-                .help(isPastReset
+                .help(isAwaitingData
                       ? "Reset — waiting for new data"
                       : UsageFormatting.resetDescription(window.resetsAt, style: resetStyle, now: now) ?? "")
         }

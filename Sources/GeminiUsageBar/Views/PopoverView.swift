@@ -67,7 +67,9 @@ struct PopoverView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSPopover.willShowNotification)) { _ in
             now = Date()
         }
-        .onChange(of: store.lastRefresh) { _, _ in now = Date() }
+        // Any store change, including the tick at a window's reset time, re-reads the clock, so
+        // the rows drop a window that has reset together with the menu bar and its tooltip.
+        .onReceive(store.objectWillChange) { _ in now = Date() }
         .preferredColorScheme(preferredColorScheme)
     }
 
@@ -85,8 +87,15 @@ struct PopoverView: View {
         !settings.antigravityPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Also when an auto-detected agy can't be used (an Intel-only build): the section says why
+    /// instead of Antigravity silently disappearing.
     private var showsAntigravity: Bool {
-        settings.antigravityEnabled && (store.antigravityAvailable || hasCustomAgyPath)
+        StoreRules.showsAntigravitySection(
+            enabled: settings.antigravityEnabled,
+            agyAvailable: store.antigravityAvailable,
+            hasCustomPath: hasCustomAgyPath,
+            unusableReason: store.antigravityUnusableReason
+        )
     }
 
     /// When the numbers on screen were fetched: the oldest of the sources shown with data, so a
@@ -129,7 +138,8 @@ struct PopoverView: View {
                     resetStyle: settings.resetTimeStyle,
                     showPace: settings.paceMarkerEnabled,
                     now: now,
-                    hasCustomPath: hasCustomAgyPath
+                    hasCustomPath: hasCustomAgyPath,
+                    agyIsUnusable: store.antigravityUnusableReason != nil
                 )
             }
 
