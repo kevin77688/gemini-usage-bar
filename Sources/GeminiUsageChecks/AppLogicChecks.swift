@@ -214,11 +214,27 @@ enum AppLogicChecks {
             let resolved = evaluate(snapshot([cloud, app], at: earlier), snapshot([app]), ["cloud-1", "app-1"])
             t.expectEqual(resolved.resolved, [cloud], "gone from a fresh check: resolved")
             t.expectEqual(resolved.announced, ["app-1"])
-            t.expectEqual(evaluate(snapshot([cloud], at: now.addingTimeInterval(-7 * 3600)), snapshot([]), ["cloud-1"]).resolved, [],
-                          "stale baseline (7 h): no 'Resolved'")
+            let stale = snapshot([cloud], at: now.addingTimeInterval(-7 * 3600))
+            let staleGone = evaluate(stale, snapshot([]), ["cloud-1"])
+            t.expectEqual(staleGone.resolved, [], "stale baseline (7 h): no 'Resolved'")
+            t.expectEqual(staleGone.announced, [], "but its feed loaded without it: forgotten")
             let untracked = evaluate(snapshot([cloud], at: earlier), snapshot([], checked: [geminiApp]), ["cloud-1"])
             t.expectEqual(untracked.resolved, [], "its service is no longer tracked: not a resolution")
             t.expectEqual(untracked.announced, [], "and no longer announced")
+
+            // Against a stale snapshot (never carried through a partial check) an incident whose
+            // feed didn't load may still be active: it stays announced. One whose feed loaded is
+            // forgotten, also when only its service is no longer tracked.
+            t.expectEqual(evaluate(stale, snapshot([], checked: [geminiApp]), ["cloud-1"]).announced, ["cloud-1"],
+                          "stale snapshot, Cloud feed not loaded: kept")
+            let assist = incident("assist-1", codeAssist)
+            let staleAssist = snapshot([assist], checked: [geminiApp, vertex, codeAssist], at: now.addingTimeInterval(-7 * 3600))
+            t.expectEqual(evaluate(staleAssist, snapshot([]), ["assist-1"]).announced, [], "stale snapshot, its feed loaded without it: forgotten")
+
+            // An id in neither snapshot (no known feed) goes once every feed loaded.
+            t.expectEqual(evaluate(nil, snapshot([], checked: [geminiApp]), ["old-1"]).announced, ["old-1"], "unknown incident, a feed not loaded: kept")
+            t.expectEqual(evaluate(snapshot([]), snapshot([], checked: [vertex]), ["old-1"]).announced, ["old-1"], "the other feed not loaded: kept")
+            t.expectEqual(evaluate(nil, snapshot([]), ["old-1"]).announced, [], "unknown incident, every feed loaded: forgotten")
         }
     }
 
@@ -276,9 +292,22 @@ enum AppLogicChecks {
             let firstPoll = evaluate(restored, afterRestart.snapshot, ["cloud-1", "app-1"])
             t.expectEqual(firstPoll.resolved, [], "stale baseline: no 'Resolved'")
             t.expectEqual(firstPoll.opened, [])
+            t.expectEqual(firstPoll.announced, ["cloud-1"], "the unloaded feed's incident stays announced, the loaded feed's ended one doesn't")
             let cloudBack = snapshot([], at: now.addingTimeInterval(180))
-            t.expectEqual(evaluate(afterRestart.snapshot, cloudBack, firstPoll.announced).resolved, [],
-                          "the Cloud feed loads 3 min later: no 'Resolved' for the 3-day-old incident")
+            let ended = evaluate(afterRestart.snapshot, cloudBack, firstPoll.announced)
+            t.expectEqual(ended.resolved, [], "the Cloud feed loads 3 min later: no 'Resolved' for the 3-day-old incident")
+            t.expectEqual(ended.announced, [], "and every feed loaded without it: forgotten")
+
+            // The incident is still active when the Cloud feed loads: no second banner, also after
+            // more partial checks (the kept id is in neither snapshot then).
+            let stillActive = evaluate(afterRestart.snapshot, snapshot([cloud], at: now.addingTimeInterval(180)), firstPoll.announced)
+            t.expectEqual(stillActive.opened, [], "the Cloud feed loads, incident still active: no repeated banner")
+            t.expectEqual(stillActive.announced, ["cloud-1"])
+            let secondPartial = snapshot([], checked: [geminiApp], at: now.addingTimeInterval(600))
+            let stillUnchecked = evaluate(afterRestart.snapshot, secondPartial, firstPoll.announced)
+            t.expectEqual(stillUnchecked.announced, ["cloud-1"], "a second partial check keeps it announced")
+            let loadsLater = evaluate(secondPartial, snapshot([cloud], at: now.addingTimeInterval(1200)), stillUnchecked.announced)
+            t.expectEqual(loadsLater.opened, [], "the Cloud feed loads after two partial checks: no repeated banner")
             let atLimit = snapshot([cloud, app], at: now.addingTimeInterval(-maxAge))
             t.expectEqual(merge(partial, atLimit, tracked).snapshot, partial, "exactly the baseline age: stale, as for 'Resolved'")
             t.expectEqual(evaluate(atLimit, partial, ["cloud-1", "app-1"]).resolved, [], "the same boundary in evaluateStatus")

@@ -32,7 +32,8 @@ public enum NotificationRules {
         public var opened: [StatusIncident]
         /// Incidents of tracked services that are no longer active.
         public var resolved: [StatusIncident]
-        /// Updated memory: ids of active incidents already announced.
+        /// Updated memory: ids of announced incidents that are active, or that this check couldn't
+        /// see because their feed didn't load.
         public var announced: Set<String>
 
         public init(opened: [StatusIncident], resolved: [StatusIncident], announced: Set<String>) {
@@ -173,7 +174,23 @@ public enum NotificationRules {
             resolved.append(incident)
         }
 
-        announced.formIntersection(currentIDs)
+        // An announced incident this check doesn't list is forgotten only when the check shows it
+        // is over or no longer tracked. A previous incident whose feed didn't load can't be judged
+        // when the previous snapshot is stale: `mergePartialStatus` doesn't carry such a snapshot,
+        // so a failed feed and an untracked service look alike here. Forgetting it would repeat
+        // its banner when the feed loads again with the incident still active (the cache restored
+        // after a long quit or sleep, then a partial first check). Keeping its id can only ever
+        // hold back a second banner for that same incident. A fresh previous snapshot's incidents
+        // of a failed feed are in `current` (carried), so missing ones are no longer tracked.
+        // Ids in neither snapshot (such as one kept that way, a check later) have no known feed,
+        // so they go once every feed loaded.
+        let loadedFeeds = Set(StatusService.catalog.filter { checkedServices.contains($0.id) }.map(\.feed))
+        let previousFeeds = Dictionary(previousIncidents.map { ($0.id, $0.feed) }, uniquingKeysWith: { first, _ in first })
+        announced = announced.filter { id in
+            if currentIDs.contains(id) { return true }
+            if let feed = previousFeeds[id] { return !baselineIsFresh && !loadedFeeds.contains(feed) }
+            return !loadedFeeds.isSuperset(of: StatusService.Feed.allCases)
+        }
         return StatusChanges(opened: opened, resolved: resolved, announced: announced)
     }
 
@@ -188,7 +205,8 @@ public enum NotificationRules {
     /// such as the cache restored after days with the app quit, says nothing about now: carrying
     /// it would show old incidents as current under this check's date, and that new date would
     /// make them a fresh baseline for a false "Resolved" once the feed loads. The failed feeds'
-    /// services are then just reported as unchecked.
+    /// services are then just reported as unchecked (`evaluateStatus` still keeps their incidents
+    /// announced, so no banner repeats).
     public static func mergePartialStatus(
         _ current: StatusSnapshot,
         previous: StatusSnapshot?,
