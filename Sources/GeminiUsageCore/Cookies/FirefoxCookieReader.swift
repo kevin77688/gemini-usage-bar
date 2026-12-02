@@ -1,0 +1,198 @@
+import Foundation
+
+/// Firefox profiles (`profiles.ini` + `Profiles/*`) and `cookies.sqlite` reading.
+enum FirefoxCookieReader {
+    struct Profile {
+        var id: String
+        var name: String
+        var directory: URL
+        var rank: Int
+    }
+
+    static func root(home: URL) -> URL {
+        home.appendingPathComponent("Library/Application Support/Firefox", isDirectory: true)
+    }
+
+    static func profilesDirectory(home: URL) -> URL {
+        root(home: home).appendingPathComponent("Profiles", isDirectory: true)
+    }
+
+    // MARK: Discovery (filesystem + profiles.ini only)
+
+    static func availableProfiles(home: URL) -> [BrowserProfile] {
+        let profiles = discover(home: home)
+        var nameCounts: [String: Int] = [:]
+        for profile in profiles { nameCounts[profile.name, default: 0] += 1 }
+        return profiles.map { profile in
+            let label = (nameCounts[profile.name] ?? 0) > 1 ? "\(profile.name) (\(profile.id))" : profile.name
+            return BrowserProfile(browser: .firefox, profileID: profile.id, displayName: "\(BrowserKind.firefox.displayName) — \(label)")
+        }
+    }
+
+    /// Profiles that have a `cookies.sqlite`, install defaults first, then `Default=1`, then the rest
+    /// in `profiles.ini` order, then unlisted folders alphabetically.
+    static func discover(home: URL) -> [Profile] {
+        let fileManager = FileManager.default
+        let firefoxRoot = root(home: home)
+        let profilesDir = profilesDirectory(home: home)
+        var found: [Profile] = []
+        var seen = Set<String>()
+
+        func add(id: String, name: String, directory: URL, rank: Int) {
+            guard !seen.contains(id),
+                  fileManager.fileExists(atPath: directory.appendingPathComponent("cookies.sqlite").path)
+            else { return }
+            seen.insert(id)
+            found.append(Profile(id: id, name: name, directory: directory, rank: rank))
+        }
+
+        let sections = iniSections(at: firefoxRoot.appendingPathComponent("profiles.ini"))
+        let installDefaults = Set(sections.filter { $0.name.hasPrefix("Install") }.compactMap { $0.values["Default"] })
+        for section in sections where section.name.hasPrefix("Profile") {
+            guard let path = section.values["Path"], !path.isEmpty else { continue }
+            let isRelative = section.values["IsRelative"] != "0"
+            let directory = isRelative
+                ? firefoxRoot.appendingPathComponent(path, isDirectory: true)
+                : URL(fileURLWithPath: path, isDirectory: true)
+            let id = profileID(for: directory, profilesDir: profilesDir)
+            let rank = installDefaults.contains(path) ? 0 : (section.values["Default"] == "1" ? 1 : 2)
+            let name = section.values["Name"].flatMap { $0.isEmpty ? nil : $0 } ?? folderDisplayName(directory.lastPathComponent)
+            add(id: id, name: name, directory: directory, rank: rank)
+        }
+        let folders = ((try? fileManager.contentsOfDirectory(atPath: profilesDir.path)) ?? []).sorted()
+        for folder in folders where !folder.hasPrefix(".") {
+            let directory = profilesDir.appendingPathComponent(folder, isDirectory: true)
+            add(id: folder, name: folderDisplayName(folder), directory: directory, rank: 3)
+        }
+        // Stable: equal ranks keep discovery order.
+        return found.enumerated()
+            .sorted { $0.element.rank != $1.element.rank ? $0.element.rank < $1.element.rank : $0.offset < $1.offset }
+            .map(\.element)
+    }
+
+    /// Path relative to `Profiles/` when inside it, else the absolute path.
+    static func profileID(for directory: URL, profilesDir: URL) -> String {
+        let path = directory.standardizedFileURL.path
+        let base = profilesDir.standardizedFileURL.path + "/"
+        if path.hasPrefix(base), path.count > base.count {
+            return String(path.dropFirst(base.count))
+        }
+        return path
+    }
+
+    /// "abcd1234.default-release" → "default-release".
+    static func folderDisplayName(_ folder: String) -> String {
+        guard let dot = folder.firstIndex(of: "."), folder.index(after: dot) < folder.endIndex else { return folder }
+        return String(folder[folder.index(after: dot)...])
+    }
+
+    /// Resolves a stored profile ID. Relative IDs may not escape `Profiles/`; absolute IDs must be
+    /// listed in profiles.ini.
+    static func directory(forProfileID id: String, home: URL) -> URL? {
+        guard !id.isEmpty, !id.contains("\0") else { return nil }
+        if id.hasPrefix("/") {
+            return discover(home: home).first { $0.id == id }?.directory
+        }
+        let components = id.split(separator: "/")
+        guard !components.contains(where: { $0 == ".." || $0 == "." }) else { return nil }
+        return profilesDirectory(home: home).appendingPathComponent(id, isDirectory: true)
+    }
+
+    struct INISection {
+        var name: String
+        var values: [String: String]
+    }
+
+    static func iniSections(at url: URL) -> [INISection] {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return parseINI(text)
+    }
+
+    static func parseINI(_ text: String) -> [INISection] {
+        var sections: [INISection] = []
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix(";") || line.hasPrefix("#") { continue }
+            if line.hasPrefix("["), line.hasSuffix("]") {
+                sections.append(INISection(name: String(line.dropFirst().dropLast()), values: [:]))
+                continue
+            }
+            guard !sections.isEmpty, let equals = line.firstIndex(of: "=") else { continue }
+            let key = line[..<equals].trimmingCharacters(in: .whitespaces)
+            let value = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+            sections[sections.count - 1].values[key] = value
+        }
+        return sections
+    }
+
+    // MARK: Reading
+
+    /// Firefox has stored `expiry` in seconds; newer builds use milliseconds. Second-based values
+    /// are far below 1e11 (year 5138), millisecond-based ones far above.
+    static func date(fromFirefoxExpiry raw: Int64) -> Date? {
+        guard raw > 0 else { return nil }
+        let seconds = raw > 100_000_000_000 ? Double(raw) / 1000 : Double(raw)
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    static func cookies(home: URL, profileID: String, filter: CookieDomainFilter, temporaryRoot: URL) throws -> [BrowserCookie] {
+        guard let directory = directory(forProfileID: profileID, home: home) else {
+            throw UsageError.other("Unknown Firefox profile “\(profileID)”.")
+        }
+        let database = directory.appendingPathComponent("cookies.sqlite")
+        guard FileManager.default.fileExists(atPath: database.path) else {
+            throw UsageError.other("No cookie database found for Firefox profile “\(profileID)”. Open Firefox once, then try again.")
+        }
+        return try CookieDatabaseSnapshot.withPrivateCopy(of: database, temporaryRoot: temporaryRoot, browserName: BrowserKind.firefox.displayName) { copy in
+            try read(copy: copy, filter: filter)
+        }
+    }
+
+    static func read(copy: URL, filter: CookieDomainFilter) throws -> [BrowserCookie] {
+        let db = try SQLiteReader.openCopy(at: copy)
+        guard try db.tableNames().contains("moz_cookies") else {
+            throw UsageError.other("Firefox's cookie database has an unknown format.")
+        }
+        let columns = try db.columns(of: "moz_cookies")
+        guard columns.contains("host"), columns.contains("name") else {
+            throw UsageError.other("Firefox's cookie database has an unknown format.")
+        }
+        func column(_ name: String, fallback: String) -> String {
+            columns.contains(name) ? name : fallback
+        }
+        let select = [
+            "host",
+            "name",
+            column("value", fallback: "''"),
+            column("path", fallback: "'/'"),
+            column("expiry", fallback: "0"),
+            column("isSecure", fallback: "0"),
+            column("isHttpOnly", fallback: "0"),
+            column("originAttributes", fallback: "''"),
+        ].joined(separator: ", ")
+        let order = columns.contains("creationTime") ? " ORDER BY creationTime" : ""
+
+        var defaultContext: [BrowserCookie] = []
+        var containers: [BrowserCookie] = []
+        try db.forEachRow("SELECT \(select) FROM moz_cookies\(order)") { row in
+            let host = row.text(0)
+            guard filter.matches(host) else { return }
+            let attributes = row.text(7)
+            // Partitioned (Total Cookie Protection / CHIPS) and private-window cookies never apply
+            // to a first-party request.
+            if attributes.contains("partitionKey=") || attributes.contains("privateBrowsingId=") { return }
+            let cookie = BrowserCookie(
+                domain: host,
+                name: row.text(1),
+                value: row.text(2),
+                path: CookieMatching.effectivePath(row.text(3)),
+                expires: date(fromFirefoxExpiry: row.int64(4)),
+                isSecure: row.int64(5) != 0,
+                isHTTPOnly: row.int64(6) != 0
+            )
+            if attributes.isEmpty { defaultContext.append(cookie) } else { containers.append(cookie) }
+        }
+        // Default-container cookies first so they win de-duplication in CookieHeaderBuilder.
+        return defaultContext + containers
+    }
+}
