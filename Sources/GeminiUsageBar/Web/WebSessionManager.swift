@@ -42,7 +42,7 @@ final class WebSessionManager: NSObject, ObservableObject {
     private var loginWindow: LoginWindow?
     /// Callers waiting for each window's outcome, by window id (a replaced window's callers still
     /// hear how it ended).
-    private var loginHandlers: [Int: [(Bool) -> Void]] = [:]
+    private var loginHandlers: [Int: [(GeminiSignInFlow.Outcome) -> Void]] = [:]
     private var lastLoginWindowID = 0
     private var sessionRefreshTask: Task<Bool, Never>?
     private var signOutTask: Task<Void, Never>?
@@ -59,19 +59,21 @@ final class WebSessionManager: NSObject, ObservableObject {
     }
 
     /// Opens a window with a WKWebView at gemini.google.com/u/<n>/usage. When a signed-in page of
-    /// account n is reached, closes itself and calls `onFinish(true)`; closing the window early calls
-    /// `onFinish(false)`. If a session already exists, success also needs a pass through Google's
-    /// sign-in, or the user keeping the signed-in account n ("Use This Account"; see
+    /// account n is reached, closes itself and calls `onFinish(.signedIn)`; closing the window early
+    /// calls `onFinish(.cancelled)`. If a session already exists, `.signedIn` also needs a pass
+    /// through Google's sign-in; the user may instead keep the signed-in account n
+    /// ("Use This Account", `.keptSession`: the session in use, not a new sign-in; see
     /// `WebLoginWindowController`). A window already open for another account is cancelled (its
-    /// callers get `false`) and replaced. During a sign-out the window opens once the wipe is done.
-    func presentLogin(accountIndex: Int, onFinish: @escaping (Bool) -> Void) {
+    /// callers get `.cancelled`) and replaced. During a sign-out the window opens once the wipe is
+    /// done.
+    func presentLogin(accountIndex: Int, onFinish: @escaping (GeminiSignInFlow.Outcome) -> Void) {
         if let signOutTask {
             // Opened now, the window would show (and could finish on) the session being wiped, and
             // the wipe would then remove the new sign-in.
             Task { [weak self] in
                 await signOutTask.value
                 guard let self else {
-                    onFinish(false)
+                    onFinish(.cancelled)
                     return
                 }
                 self.presentLogin(accountIndex: accountIndex, onFinish: onFinish)
@@ -96,8 +98,8 @@ final class WebSessionManager: NSObject, ObservableObject {
             sessionExists: hasSession,
             dataStore: dataStore,
             userAgent: Self.safariUserAgent
-        ) { [weak self] success in
-            self?.loginWindowDidFinish(id: id, success: success)
+        ) { [weak self] outcome in
+            self?.loginWindowDidFinish(id: id, outcome: outcome)
         }
         loginWindow = LoginWindow(id: id, controller: controller)
         isLoginWindowOpen = true
@@ -201,7 +203,7 @@ final class WebSessionManager: NSObject, ObservableObject {
         }
     }
 
-    /// Closes the open sign-in window, if any; its callers hear `false` on the next turn. It is
+    /// Closes the open sign-in window, if any; its callers hear `.cancelled` on the next turn. It is
     /// detached right away, so a new `presentLogin` opens a fresh window.
     private func cancelLoginWindow() {
         guard let open = loginWindow else { return }
@@ -210,24 +212,25 @@ final class WebSessionManager: NSObject, ObservableObject {
         open.controller.cancel()
     }
 
-    private func loginWindowDidFinish(id: Int, success: Bool) {
+    private func loginWindowDidFinish(id: Int, outcome: GeminiSignInFlow.Outcome) {
         let isCurrent = loginWindow?.id == id
         if isCurrent {
             loginWindow = nil
             isLoginWindowOpen = false
         }
         // A window detached by `cancelLoginWindow` (sign-out, or replaced by another account's)
-        // reports `false` even if it succeeded just before.
-        let success = success && isCurrent
+        // reports `.cancelled` even if it succeeded just before.
+        let outcome = isCurrent ? outcome : .cancelled
         let handlers = loginHandlers.removeValue(forKey: id) ?? []
-        if success {
+        switch outcome {
+        case .signedIn, .keptSession:
             updateHasSession(true)
-        } else {
+        case .cancelled:
             // The user may have signed in and closed the window before the usage page finished.
             Task { await self.reloadSessionState() }
         }
         for handler in handlers {
-            handler(success)
+            handler(outcome)
         }
     }
 

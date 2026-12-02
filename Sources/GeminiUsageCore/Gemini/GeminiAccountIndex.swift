@@ -42,13 +42,14 @@ extension GeminiWebClient {
 /// `/u/0/app`), which must not count. The first time that happens the window offers Google's
 /// add-account sign-in for n; later mismatches only explain that Google has no account n (no loop).
 /// A window opened while a session already exists ("Sign In Again…") succeeds only after a
-/// navigation went through accounts.google.com, so it does not close on the page it opened with.
+/// navigation went through accounts.google.com, so it does not close on the page it opened with;
+/// on that page the user may keep the session instead (`Outcome.keptSession`).
 public struct GeminiSignInFlow: Equatable, Sendable {
     public enum Verdict: Equatable, Sendable {
         /// Account n is signed in: close the window and report success.
         case signedIn
         /// Account n's page, but nothing went through Google's sign-in since the window opened on an
-        /// existing session: keep the window open.
+        /// existing session: keep the window open (the user may keep that session).
         case alreadySignedIn
         /// First time Google showed account `opened` instead of n: load `addAccountURL` (Google's
         /// add-account sign-in, continuing to account n).
@@ -90,6 +91,49 @@ public struct GeminiSignInFlow: Equatable, Sendable {
         }
         offeredAddAccount = true
         return .offerAddAccount(opened: opened, addAccountURL: GeminiWebClient.addSessionURL(accountIndex: accountIndex))
+    }
+
+    /// How a sign-in window ended.
+    public enum Outcome: Equatable, Sendable {
+        /// A `.signedIn` verdict: the session may be new, and another person's account under the
+        /// same index.
+        case signedIn
+        /// The user kept the session the window opened on ("Use This Account" on an
+        /// `.alreadySignedIn` page): nothing went through Google's sign-in, so it is the session
+        /// already in use.
+        case keptSession
+        /// Closed, replaced by another window or cancelled by a sign-out without either.
+        case cancelled
+    }
+
+    /// What the app does once a sign-in window ended.
+    public enum FollowUp: Equatable, Sendable {
+        /// Take the window's session as new credentials: switch to the in-app sign-in and fetch,
+        /// dropping the numbers and notification memory of the previous credentials.
+        case adoptSession
+        /// Fetch again with the credentials in use, keeping their numbers and notification memory:
+        /// the window's page load may have rotated the session's short-lived cookies, and the
+        /// refresh still notices a changed session by its fingerprint.
+        case refresh
+        case nothing
+    }
+
+    /// - Parameter usingWebSession: the app's credential source is the in-app sign-in when the
+    ///   window ends.
+    public static func followUp(after outcome: Outcome, usingWebSession: Bool) -> FollowUp {
+        switch outcome {
+        case .signedIn:
+            return .adoptSession
+        case .keptSession:
+            // Adopting the unchanged session would clear its numbers and show the threshold
+            // notifications already shown again. Kept after another source was picked meanwhile,
+            // it replaces that source like a sign-in does.
+            return usingWebSession ? .refresh : .adoptSession
+        case .cancelled:
+            // Closed on a page that may have left a working session (e.g. a passkey prompt after
+            // signing in): don't keep the error up until the next timer refresh.
+            return usingWebSession ? .refresh : .nothing
+        }
     }
 
     /// Google's sign-in host (sign-in, add-account and account-switching pages).

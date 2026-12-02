@@ -11,12 +11,12 @@ import WebKit
 /// the page itself does not look signed out; when a session existed before the window opened, a
 /// navigation must also have gone through accounts.google.com (`GeminiSignInFlow` has the rules,
 /// including the one-time add-account offer when Google shows another account). Then the window
-/// closes and `onFinish(true)` is called. On a page of account n judged "already signed in" (the
-/// window opened on an existing session and nothing went through Google's sign-in yet) the hint bar
-/// offers "Use This Account": it closes the window and reports `true` if the store still holds a
-/// Google session. Closing the window otherwise calls `onFinish(false)`. `onFinish` is called
-/// exactly once, on a later main-actor turn (never from inside `NSWindow.close`, so the owner may
-/// release this controller in the callback).
+/// closes and `onFinish(.signedIn)` is called. On a page of account n judged "already signed in"
+/// (the window opened on an existing session and nothing went through Google's sign-in yet) the
+/// hint bar offers "Use This Account": it closes the window and reports `.keptSession` if the store
+/// still holds a Google session. Closing the window otherwise calls `onFinish(.cancelled)`.
+/// `onFinish` is called exactly once, on a later main-actor turn (never from inside
+/// `NSWindow.close`, so the owner may release this controller in the callback).
 ///
 /// Only https (and about:) pages may replace the main frame; `target=_blank` / `window.open` load in
 /// the same view when the main frame asked for an https page, or Google's own subframe for a Google
@@ -64,7 +64,7 @@ final class WebLoginWindowController: NSObject {
     let accountIndex: Int
     private let startURL: URL
     private let dataStore: WKWebsiteDataStore
-    private let onFinish: (Bool) -> Void
+    private let onFinish: (GeminiSignInFlow.Outcome) -> Void
     private var flow: GeminiSignInFlow
 
     private let window: NSWindow
@@ -103,7 +103,7 @@ final class WebLoginWindowController: NSObject {
         sessionExists: Bool,
         dataStore: WKWebsiteDataStore,
         userAgent: String,
-        onFinish: @escaping (Bool) -> Void
+        onFinish: @escaping (GeminiSignInFlow.Outcome) -> Void
     ) {
         self.accountIndex = max(0, accountIndex)
         self.startURL = GeminiWebClient.usageURL(accountIndex: accountIndex)
@@ -148,7 +148,7 @@ final class WebLoginWindowController: NSObject {
 
     /// Closes the window without success (e.g. when signing out while it is open).
     func cancel() {
-        finish(success: false, closeWindow: true)
+        finish(.cancelled, closeWindow: true)
     }
 
     // MARK: - Window
@@ -384,16 +384,13 @@ final class WebLoginWindowController: NSObject {
             updateChrome()
             return
         }
-        finish(success: true, closeWindow: true, confirmSession: true)
+        finish(.keptSession, closeWindow: true)
     }
 
     // MARK: - Completion
 
-    /// - Parameters:
-    ///   - closeWindow: false when AppKit is already closing the window (`windowWillClose`).
-    ///   - confirmSession: success stands only if the store still holds a Google session (the
-    ///     "already signed in" verdict it rests on may be old).
-    private func finish(success: Bool, closeWindow: Bool, confirmSession: Bool = false) {
+    /// - Parameter closeWindow: false when AppKit is already closing the window (`windowWillClose`).
+    private func finish(_ outcome: GeminiSignInFlow.Outcome, closeWindow: Bool) {
         guard !finished else { return }
         finished = true
 
@@ -413,12 +410,15 @@ final class WebLoginWindowController: NSObject {
         let onFinish = self.onFinish
         let dataStore = self.dataStore
         Task { @MainActor in
-            var success = success
-            if success && confirmSession {
-                success = WebSessionManager.hasGoogleSession(in: await dataStore.httpCookieStore.allCookies())
+            var outcome = outcome
+            // The "already signed in" verdict a kept session rests on may be old: it stands only if
+            // the store still holds a Google session.
+            if outcome == .keptSession,
+               !WebSessionManager.hasGoogleSession(in: await dataStore.httpCookieStore.allCookies()) {
+                outcome = .cancelled
             }
             withExtendedLifetime(self) {
-                onFinish(success)
+                onFinish(outcome)
             }
         }
     }
@@ -479,7 +479,7 @@ final class WebLoginWindowController: NSObject {
         defer { updateChrome() }
         switch verdict {
         case .signedIn:
-            finish(success: true, closeWindow: true)
+            finish(.signedIn, closeWindow: true)
         case .alreadySignedIn:
             showHint(alreadySignedInHint)
         case .offerAddAccount(let opened, let addAccountURL):
@@ -531,7 +531,7 @@ final class WebLoginWindowController: NSObject {
 
 extension WebLoginWindowController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
-        finish(success: false, closeWindow: false)
+        finish(.cancelled, closeWindow: false)
     }
 
     func windowDidResize(_ notification: Notification) {

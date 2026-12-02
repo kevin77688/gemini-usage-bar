@@ -89,15 +89,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 self?.statusItemController?.closePopover()
                 NSApp.activate()
-                webSession.presentLogin(accountIndex: settings.accountIndex) { success in
-                    store.didFinishWebLogin(success: success)
-                    if !success, settings.credentialSource == .webLogin {
-                        // Closed without finishing ("Sign In Again…" on the already-signed-in page,
-                        // or on a passkey prompt after signing in): the window's page load may have
-                        // left a working, freshly rotated session, so re-check now rather than keep
-                        // the error up until the next timer refresh (a plain refresh: its session
-                        // fingerprint still notices if another account signed in meanwhile).
+                webSession.presentLogin(accountIndex: settings.accountIndex) { outcome in
+                    let usingWebSession = settings.credentialSource == .webLogin
+                    switch GeminiSignInFlow.followUp(after: outcome, usingWebSession: usingWebSession) {
+                    case .adoptSession:
+                        store.didFinishWebLogin(success: true)
+                    case .refresh:
+                        // "Use This Account" on the session in use, or closed without finishing
+                        // (e.g. on a passkey prompt after signing in). Not `didFinishWebLogin`: it
+                        // would clear the numbers and notification memory of an unchanged session.
+                        // The window's page load did what the store's hidden-page recovery does,
+                        // so re-reading its cookies now is enough, recovery backoff or not.
                         Task { await store.refreshGemini() }
+                    case .nothing:
+                        break
                     }
                 }
             },

@@ -556,6 +556,21 @@ private extension GeminiChecks {
             t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/0/usage")), .signedIn)
         }
 
+        t.suite("Sign-in window: what the app does when it ends") {
+            typealias Flow = GeminiSignInFlow
+            // A sign-in may be another account: new credentials, whatever the source was.
+            t.expectEqual(Flow.followUp(after: .signedIn, usingWebSession: true), .adoptSession)
+            t.expectEqual(Flow.followUp(after: .signedIn, usingWebSession: false), .adoptSession)
+            // "Use This Account" keeps the session in use: a plain refresh, so its numbers stay and
+            // thresholds already notified don't fire again.
+            t.expectEqual(Flow.followUp(after: .keptSession, usingWebSession: true), .refresh)
+            // ...unless another source was picked while the window was open: the user chose this one.
+            t.expectEqual(Flow.followUp(after: .keptSession, usingWebSession: false), .adoptSession)
+            // Closed early: re-check the in-app session now; other sources ignore the WebKit store.
+            t.expectEqual(Flow.followUp(after: .cancelled, usingWebSession: true), .refresh)
+            t.expectEqual(Flow.followUp(after: .cancelled, usingWebSession: false), .nothing)
+        }
+
         t.suite("Sign-in window: navigation policy") {
             for text in [
                 "https://accounts.google.com/v3/signin/identifier",
