@@ -576,9 +576,21 @@ final class UsageStore: ObservableObject {
             return
         }
         let customPath = customAntigravityPath
-        guard AntigravityClient.locateBinary(customPath: customPath) != nil else {
+        var lookupError: UsageError?
+        do {
+            _ = try AntigravityClient.resolveBinary(customPath: customPath)
+        } catch {
+            lookupError = error as? UsageError ?? .toolMissing(AntigravityClient.missingBinaryMessage)
+        }
+        if let lookupError {
             antigravityAvailable = false
-            antigravityError = .toolMissing(customPath.map { "Antigravity CLI not found at \($0)." } ?? "Antigravity CLI (agy) not found.")
+            // Keep resolveBinary's specific text (e.g. an Intel-only agy that would need Rosetta);
+            // otherwise say where we looked.
+            if case .toolMissing(let message) = lookupError, message != AntigravityClient.missingBinaryMessage {
+                antigravityError = lookupError
+            } else {
+                antigravityError = .toolMissing(customPath.map { "Antigravity CLI not found at \($0)." } ?? "Antigravity CLI (agy) not found.")
+            }
             // The popover hides the section without agy: its old numbers must not linger in the
             // menu bar, tooltip or snapshot either. They come back once agy is found again.
             if antigravity != nil {

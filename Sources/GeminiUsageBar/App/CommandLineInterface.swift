@@ -621,10 +621,11 @@ private struct Diagnostics {
         section("Antigravity" + (settings.antigravityEnabled ? "" : " (disabled in settings)"))
         let custom = settings.antigravityPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let customPath = custom.isEmpty ? nil : custom
-        if let binary = AntigravityClient.locateBinary(customPath: customPath) {
-            line("agy", binary.path)
-        } else {
-            line("agy", "not found" + (customPath.map { " (custom path \($0))" } ?? ""))
+        do {
+            line("agy", try AntigravityClient.resolveBinary(customPath: customPath).path)
+        } catch {
+            let reason = (error as? UsageError)?.errorDescription ?? "not found"
+            line("agy", reason + (customPath.map { " (custom path \($0))" } ?? ""))
         }
 
         let started = Date()

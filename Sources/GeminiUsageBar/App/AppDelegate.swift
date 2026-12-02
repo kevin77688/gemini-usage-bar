@@ -78,6 +78,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) -> AppActions {
         AppActions(
             signInWithGoogle: { [weak self] in
+                if webSession.hasSession, settings.credentialSource != .webLogin {
+                    // A session already exists (e.g. the first sign-in window was closed after Google
+                    // signed in). A window opened on an existing session waits for a fresh sign-in,
+                    // so use the session directly; "Sign In Again…" (source .webLogin) still opens it.
+                    store.didFinishWebLogin(success: true)
+                    return
+                }
                 self?.statusItemController?.closePopover()
                 NSApp.activate()
                 webSession.presentLogin(accountIndex: settings.accountIndex) { success in
