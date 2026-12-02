@@ -86,6 +86,27 @@ public enum NotificationOwnerMemory {
         return State(memory: memory, owner: owner, parked: parked)
     }
 
+    /// One Gemini app result's notification step, in the only safe order: forget `scope` (the
+    /// session behind the credential changed), make `owner` the current owner (`bind`), then
+    /// evaluate `owner`'s `windows` against its own memory. One function, so no caller can compare
+    /// one account's usage with another account's memory, or with memory it was about to forget.
+    public static func evaluate(
+        _ state: State,
+        windows: [UsageWindow],
+        owner: String,
+        forgetting scope: Scope?,
+        thresholds: [Int],
+        now: Date,
+        windowPrefix: String,
+        limit: Int = defaultLimit
+    ) -> (state: State, events: [NotificationRules.UsageEvent]) {
+        var state = scope.map { forget(state, scope: $0, windowPrefix: windowPrefix) } ?? state
+        state = bind(state, to: owner, windowPrefix: windowPrefix, limit: limit)
+        let outcome = NotificationRules.evaluateUsage(windows: windows, memory: state.memory, thresholds: thresholds, now: now)
+        state.memory = outcome.memory
+        return (state, outcome.events)
+    }
+
     /// Forgets the Gemini windows of the owners in `scope`, silently. A current memory without a
     /// known owner is always forgotten (it may belong to anyone).
     public static func forget(_ state: State, scope: Scope, windowPrefix: String) -> State {

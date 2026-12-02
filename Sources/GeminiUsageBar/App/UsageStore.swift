@@ -52,10 +52,15 @@ final class UsageStore: ObservableObject {
     private var isStarted = false
     private var usageTimer: Timer?
     private var statusTimer: Timer?
-    /// One-shot: fires at the earliest known window reset.
-    private var resetTimer: Timer?
-    /// The refresh that follows a reset by `StoreRules.resetRefreshDelay`.
-    private var resetRefreshTask: Task<Void, Never>?
+    /// Re-renders at the earliest reset among the windows on screen and refreshes
+    /// `StoreRules.resetRefreshDelay` later.
+    private lazy var resetTimer = ResetRefreshTimer(
+        now: { Date() },
+        startTimer: { date, action in UsageStore.startMainTimer(at: date, action) },
+        windows: { [weak self] in (self?.gemini?.windows ?? []) + (self?.antigravity?.windows ?? []) },
+        onReset: { [weak self] in self?.objectWillChange.send() },
+        onRefresh: { [weak self] in self?.refreshAll(force: false) }
+    )
     private var wakeObserver: NSObjectProtocol?
     private var wakeRefreshTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
@@ -69,13 +74,12 @@ final class UsageStore: ObservableObject {
     private lazy var geminiClient = GeminiWebClient()
     private lazy var statusClient = GoogleStatusClient()
 
-    /// Bumped when credentials are replaced or removed; results of older fetches are dropped.
-    private var geminiEpoch = 0
-    /// Inputs each source's latest pass started with, and whether its result was dropped
-    /// (settings observers skip no-op changes, but never a change back to a dropped pass's inputs).
-    private var geminiPasses = StoreRules.RefreshInputs()
-    private var antigravityPasses = StoreRules.RefreshInputs()
-    private var statusPasses = StoreRules.RefreshInputs()
+    /// Per source: drops the results of passes overtaken by new credentials (Gemini only) or other
+    /// settings, and tells the settings observers whether a change needs a pass (never a no-op
+    /// change, always a change back to the inputs of a dropped pass).
+    private lazy var geminiGate = RefreshGate { [unowned self] in self.geminiInputs }
+    private lazy var antigravityGate = RefreshGate { [unowned self] in self.antigravityInputs }
+    private lazy var statusGate = RefreshGate { [unowned self] in self.statusInputs }
     /// `geminiInputs` that produced `gemini`, so numbers/e-mail of another account are never shown.
     private var geminiIdentity: String?
     /// `CookieHeaderBuilder.sessionFingerprint` of the session behind `gemini` ("" when it had no
@@ -130,10 +134,7 @@ final class UsageStore: ObservableObject {
         usageTimer = nil
         statusTimer?.invalidate()
         statusTimer = nil
-        resetTimer?.invalidate()
-        resetTimer = nil
-        resetRefreshTask?.cancel()
-        resetRefreshTask = nil
+        resetTimer.stop()
         wakeRefreshTask?.cancel()
         wakeRefreshTask = nil
         if let wakeObserver {
@@ -289,7 +290,8 @@ final class UsageStore: ObservableObject {
     @discardableResult
     private func startGeminiRefresh(rerunIfBusy: Bool) -> Task<Void, Never> {
         geminiLane.run(rerunIfBusy: rerunIfBusy) { [weak self] in
-            await self?.performGeminiRefresh()
+            guard let self else { return }
+            await GeminiRefreshPass.run(GeminiPassSteps(store: self))
         }
     }
 
@@ -308,135 +310,152 @@ final class UsageStore: ObservableObject {
         )
     }
 
-    /// False once credentials/settings changed under a running fetch (its result must be dropped).
-    private func isCurrentGemini(epoch: Int, inputs: String) -> Bool {
-        epoch == geminiEpoch && inputs == geminiInputs && !Task.isCancelled
-    }
-
-    /// `isCurrentGemini`, recording a dropped result: a settings change back to `inputs` must
-    /// still queue a pass (the change that dropped it may be undone within the debounce).
-    private func keepsGeminiResult(epoch: Int, inputs: String) -> Bool {
-        guard isCurrentGemini(epoch: epoch, inputs: inputs) else {
-            geminiPasses.passDropped()
-            return false
-        }
-        return true
-    }
-
-    private func performGeminiRefresh() async {
-        let epoch = geminiEpoch
-        let inputs = geminiInputs
-        let identity = geminiCredentialIdentity
-        let inputsChanged = geminiPasses.passStarted(with: inputs)
-
+    /// A Gemini pass begins. With the source off its data goes; with settings that point at other
+    /// credentials, the previous account's numbers go. False when there is nothing to fetch.
+    private func geminiPassStarted(inputsChanged: Bool) -> Bool {
         guard settings.geminiAppEnabled else {
             if gemini != nil || geminiError != nil || geminiIdentity != nil {
                 clearGeminiData(error: nil)
             }
-            return
+            return false
         }
         if inputsChanged {
             // The previous error was about other credentials.
             geminiError = nil
         }
-        if gemini != nil, geminiIdentity != inputs {
-            // Settings now point at other credentials: never show the previous account's numbers.
+        if gemini != nil, geminiIdentity != geminiInputs {
             clearGeminiData(error: geminiError)
         }
-
-        let source = settings.credentialSource
-        let accountIndex = settings.accountIndex
-        let usageURL = GeminiWebClient.usageURL(accountIndex: accountIndex)
-
-        var credentials: GeminiCredentials
-        do {
-            credentials = try await resolveCredentials(source: source, accountIndex: accountIndex, usageURL: usageURL)
-        } catch {
-            guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
-            geminiError = Self.usageError(from: error)
-            return
-        }
-        guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
-
-        var result = await fetchGemini(with: credentials)
-        // Credentials replaced or settings changed while the request ran: drop the result, success
-        // or failure (the pass queued by that change fetches the current account).
-        guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
-        if source == .webLogin, Self.isSignedOut(result), webRecoveryAllowed {
-            // Google may only want fresher short-lived cookies: let the page rotate them, retry once.
-            let recovered = await webSession.refreshSession(accountIndex: accountIndex)
-            guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
-            if recovered, let header = await webSession.cookieHeader(for: usageURL) {
-                guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
-                credentials = GeminiCredentials(cookieHeader: header, userAgent: WebSessionManager.safariUserAgent, accountIndex: accountIndex)
-                result = await fetchGemini(with: credentials)
-                guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
-            }
-            if case .success = result {
-                webRecoveryBlockedUntil = nil
-            } else {
-                webRecoveryBlockedUntil = Date().addingTimeInterval(Timing.webRecoveryBackoff)
-            }
-        }
-        // Also after the recovery's last await (a nil cookie header skips the check above).
-        guard keepsGeminiResult(epoch: epoch, inputs: inputs) else { return }
-
-        switch result {
-        case .failure(let error):
-            // Keep showing the last good numbers, with the error line.
-            geminiError = error
-        case .success(var usage):
-            let now = Date()
-            let fingerprint = CookieHeaderBuilder.sessionFingerprint(credentials.cookieHeader) ?? ""
-            // Compared with the session behind the data on screen; none known yet = the first
-            // result since launch or since that data was cleared (a restored e-mail stays until a
-            // lookup answers).
-            let session = StoreRules.sessionChange(previous: geminiSessionFingerprint, current: fingerprint)
-            geminiSessionFingerprint = fingerprint
-            let emailPlan = StoreRules.planEmail(
-                usageHasEmail: usage.accountEmail != nil,
-                session: session,
-                lookup: geminiEmailLookup,
-                now: now
-            )
-            geminiEmailLookup = emailPlan.lookup
-            if emailPlan.keepsShownEmail {
-                usage.accountEmail = gemini?.accountEmail
-            }
-            // A browser profile can switch Google accounts under the same settings; its session
-            // cookie tells. Then none of that credential's accounts may be compared with their
-            // notification memory any more.
-            let credential = StoreRules.credential(ofIdentity: identity)
-            if let known = credentialFingerprints[credential], known != fingerprint {
-                notifications.forgetGeminiWindows(.credential(ofIdentity: identity))
-            }
-            credentialFingerprints[credential] = fingerprint
-            gemini = usage
-            geminiIdentity = inputs
-            geminiError = nil
-            lastRefresh = now
-            notifications.bindGeminiWindows(to: identity)
-            notifications.evaluate(windows: usage.windows, sourceName: "Gemini app")
-            saveSnapshot()
-            scheduleResetRefresh()
-            if emailPlan.looksUp {
-                await lookUpAccountEmail(credentials: credentials, epoch: epoch, inputs: inputs)
-            }
-        }
+        return true
     }
 
-    /// The GraphQL answer has no e-mail; the /usage HTML does (display only). A lookup that finds
-    /// none (an error, or a page without it) keeps what is shown and is retried after
-    /// `StoreRules.emailRetryInterval`.
-    private func lookUpAccountEmail(credentials: GeminiCredentials, epoch: Int, inputs: String) async {
-        let page = try? await geminiClient.fetchUsageFromHTML(credentials: credentials)
-        // Credentials or settings changed meanwhile: the data on screen isn't this lookup's.
-        guard isCurrentGemini(epoch: epoch, inputs: inputs), geminiIdentity == inputs, gemini != nil else { return }
-        let email = page?.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        geminiEmailLookup = StoreRules.emailLookupFinished(found: !email.isEmpty, lookup: geminiEmailLookup, now: Date())
-        guard !email.isEmpty else { return }
-        gemini?.accountEmail = email
+    /// Fresh numbers of the configured account. True when its e-mail is to be looked up now.
+    private func showGeminiUsage(_ fetched: GeminiAppUsage, credentials: GeminiCredentials) -> Bool {
+        var usage = fetched
+        let now = Date()
+        let identity = geminiCredentialIdentity
+        let fingerprint = CookieHeaderBuilder.sessionFingerprint(credentials.cookieHeader) ?? ""
+        // Compared with the session behind the data on screen; none known yet = the first result
+        // since launch or since that data was cleared.
+        let session = StoreRules.sessionChange(previous: geminiSessionFingerprint, current: fingerprint)
+        geminiSessionFingerprint = fingerprint
+        let emailPlan = StoreRules.planEmail(
+            usageEmail: usage.accountEmail,
+            shownEmail: gemini?.accountEmail,
+            session: session,
+            lookup: geminiEmailLookup,
+            now: now
+        )
+        geminiEmailLookup = emailPlan.lookup
+        usage.accountEmail = emailPlan.email
+        // A browser profile can switch Google accounts under the same settings; its session cookie
+        // tells. Then none of that credential's accounts may be compared with their notification
+        // memory any more.
+        let credential = StoreRules.credential(ofIdentity: identity)
+        let sessionChanged = credentialFingerprints[credential].map { $0 != fingerprint } ?? false
+        credentialFingerprints[credential] = fingerprint
+        gemini = usage
+        geminiIdentity = geminiInputs
+        geminiError = nil
+        lastRefresh = now
+        notifications.evaluateGemini(
+            windows: usage.windows,
+            owner: identity,
+            forgetting: sessionChanged ? .credential(ofIdentity: identity) : nil
+        )
         saveSnapshot()
+        armResetTimer()
+        return emailPlan.looksUp
+    }
+
+    /// The /usage page's answer for the numbers on screen (display only). One that names no e-mail
+    /// keeps a confirmed e-mail and drops an unconfirmed one; either way it is retried after
+    /// `StoreRules.emailRetryInterval`.
+    private func showLookedUpEmail(_ pageEmail: String?) {
+        guard gemini != nil, geminiIdentity == geminiInputs else { return }
+        let shown = StoreRules.emailLookupFinished(
+            pageEmail: pageEmail,
+            shownEmail: gemini?.accountEmail,
+            lookup: geminiEmailLookup,
+            now: Date()
+        )
+        geminiEmailLookup = shown.lookup
+        if gemini?.accountEmail != shown.email {
+            gemini?.accountEmail = shown.email
+        }
+        saveSnapshot()
+    }
+
+    /// `GeminiRefreshPass`'s view of the store. The pass calls these only while its gate is
+    /// current, so the settings read here are the ones it started with.
+    @MainActor
+    private final class GeminiPassSteps: GeminiPassEnvironment {
+        private let store: UsageStore
+
+        init(store: UsageStore) {
+            self.store = store
+        }
+
+        var gate: RefreshGate { store.geminiGate }
+
+        var recoversWebSession: Bool {
+            store.settings.credentialSource == .webLogin && store.webRecoveryAllowed
+        }
+
+        func passStarted(inputsChanged: Bool) -> Bool {
+            store.geminiPassStarted(inputsChanged: inputsChanged)
+        }
+
+        func resolveCredentials() async -> Result<GeminiCredentials, UsageError> {
+            let accountIndex = store.settings.accountIndex
+            do {
+                return .success(try await store.resolveCredentials(
+                    source: store.settings.credentialSource,
+                    accountIndex: accountIndex,
+                    usageURL: GeminiWebClient.usageURL(accountIndex: accountIndex)
+                ))
+            } catch {
+                return .failure(UsageStore.usageError(from: error))
+            }
+        }
+
+        func fetchUsage(with credentials: GeminiCredentials) async -> Result<GeminiAppUsage, UsageError> {
+            await store.fetchGemini(with: credentials)
+        }
+
+        func renewWebSession() async -> Bool {
+            await store.webSession.refreshSession(accountIndex: store.settings.accountIndex)
+        }
+
+        func renewedWebCredentials() async -> GeminiCredentials? {
+            let accountIndex = store.settings.accountIndex
+            guard let header = await store.webSession.cookieHeader(for: GeminiWebClient.usageURL(accountIndex: accountIndex)) else {
+                return nil
+            }
+            return GeminiCredentials(cookieHeader: header, userAgent: WebSessionManager.safariUserAgent, accountIndex: accountIndex)
+        }
+
+        func webSessionRecoveryFinished(succeeded: Bool) {
+            // After a failed recovery, don't reload the hidden page on every refresh.
+            store.webRecoveryBlockedUntil = succeeded ? nil : Date().addingTimeInterval(Timing.webRecoveryBackoff)
+        }
+
+        func show(_ error: UsageError) {
+            store.geminiError = error
+        }
+
+        func show(_ usage: GeminiAppUsage, credentials: GeminiCredentials) -> Bool {
+            store.showGeminiUsage(usage, credentials: credentials)
+        }
+
+        /// The GraphQL answer has no e-mail; the /usage HTML does.
+        func lookUpAccountEmail(with credentials: GeminiCredentials) async -> String? {
+            try? await store.geminiClient.fetchUsageFromHTML(credentials: credentials).accountEmail
+        }
+
+        func showLookedUpEmail(_ email: String?) {
+            store.showLookedUpEmail(email)
+        }
     }
 
     private func fetchGemini(with credentials: GeminiCredentials) async -> Result<GeminiAppUsage, UsageError> {
@@ -518,7 +537,7 @@ final class UsageStore: ObservableObject {
     /// data. A pasted cookie or a new sign-in may be another person even under the same settings,
     /// so what those sources' accounts were notified about is forgotten too.
     private func credentialsReplaced(_ sources: Set<AppSettings.CredentialSource>) {
-        geminiEpoch &+= 1
+        geminiGate.credentialsReplaced()
         webRecoveryBlockedUntil = nil
         clearGeminiData(error: nil)
         let names = Set(sources.map(\.rawValue))
@@ -574,18 +593,8 @@ final class UsageStore: ObservableObject {
         "\(settings.antigravityEnabled ? "on" : "off")|\(customAntigravityPath ?? "")"
     }
 
-    /// False once the settings changed under a running fetch, recording the dropped result.
-    private func keepsAntigravityResult(inputs: String) -> Bool {
-        guard inputs == antigravityInputs, !Task.isCancelled else {
-            antigravityPasses.passDropped()
-            return false
-        }
-        return true
-    }
-
     private func performAntigravityRefresh() async {
-        let inputs = antigravityInputs
-        antigravityPasses.passStarted(with: inputs)
+        let (ticket, _) = antigravityGate.begin()
 
         guard settings.antigravityEnabled else {
             antigravityUnusableReason = nil
@@ -617,9 +626,12 @@ final class UsageStore: ObservableObject {
         antigravityAvailable = true
         antigravityUnusableReason = nil
 
-        do {
-            let usage = try await AntigravityClient(customPath: customPath).fetchUsage()
-            guard keepsAntigravityResult(inputs: inputs) else { return }
+        // Settings changed under the fetch: its result is dropped (recorded by the gate).
+        guard let result = try? await antigravityGate.step(ticket, { await Self.fetchAntigravity(customPath: customPath) }) else {
+            return
+        }
+        switch result {
+        case .success(let usage):
             antigravity = usage
             antigravityError = nil
             lastRefresh = Date()
@@ -628,10 +640,17 @@ final class UsageStore: ObservableObject {
                 notifications.evaluate(windows: group.windows, sourceName: "Antigravity (\(group.shortName))")
             }
             saveSnapshot()
-            scheduleResetRefresh()
+            armResetTimer()
+        case .failure(let error):
+            antigravityError = error
+        }
+    }
+
+    private static func fetchAntigravity(customPath: String?) async -> Result<AntigravityUsage, UsageError> {
+        do {
+            return .success(try await AntigravityClient(customPath: customPath).fetchUsage())
         } catch {
-            guard keepsAntigravityResult(inputs: inputs) else { return }
-            antigravityError = Self.usageError(from: error)
+            return .failure(usageError(from: error))
         }
     }
 
@@ -648,18 +667,8 @@ final class UsageStore: ObservableObject {
         settings.trackedStatusServiceIDs.sorted().joined(separator: ",")
     }
 
-    /// False once the tracked services changed under a running fetch, recording the dropped result.
-    private func keepsStatusResult(inputs: String) -> Bool {
-        guard inputs == statusInputs, !Task.isCancelled else {
-            statusPasses.passDropped()
-            return false
-        }
-        return true
-    }
-
     private func performStatusRefresh() async {
-        let inputs = statusInputs
-        statusPasses.passStarted(with: inputs)
+        let (ticket, _) = statusGate.begin()
         // Re-arm the poll after every check (10 min, 3 min while an incident is active).
         defer { scheduleStatusTimer() }
 
@@ -672,9 +681,19 @@ final class UsageStore: ObservableObject {
             }
             return
         }
-        do {
-            let fetched = try await statusClient.fetch(services: services)
-            guard keepsStatusResult(inputs: inputs) else { return }
+        let client = statusClient
+        // The tracked services changed under the fetch: its result is dropped (recorded by the gate).
+        guard let result = try? await statusGate.step(ticket, { () async -> Result<StatusSnapshot, Error> in
+            do {
+                return .success(try await client.fetch(services: services))
+            } catch {
+                return .failure(error)
+            }
+        }) else {
+            return
+        }
+        switch result {
+        case .success(let fetched):
             let previous = status
             // One feed failed: keep the last known incidents of the services it covers (no false
             // "operational", no repeated banner once it loads again) and say what wasn't checked.
@@ -685,8 +704,7 @@ final class UsageStore: ObservableObject {
                 : "Couldn't check \(merged.unchecked.map(\.name).joined(separator: ", "))."
             notifications.evaluateStatus(previous: previous, current: merged.snapshot)
             saveSnapshot()
-        } catch {
-            guard keepsStatusResult(inputs: inputs) else { return }
+        case .failure(let error):
             statusError = Self.usageError(from: error).errorDescription ?? "Couldn't check Google's status pages."
         }
     }
@@ -736,38 +754,22 @@ final class UsageStore: ObservableObject {
         startStatusRefresh(rerunIfBusy: false)
     }
 
-    /// Arms a one-shot timer for the earliest reset time ahead among the windows on screen. At that
-    /// moment the window stops counting everywhere at once (menu bar, tooltip and popover all use
-    /// `UsageWindow.hasReset`), and its new numbers are fetched `StoreRules.resetRefreshDelay`
-    /// later, so pre-reset usage never lingers until the next interval tick. Re-armed after the
-    /// snapshot is restored and after each successful refresh.
-    private func scheduleResetRefresh() {
-        resetTimer?.invalidate()
-        resetTimer = nil
+    /// Re-armed whenever the windows on screen change: after the snapshot is restored and after
+    /// each successful refresh (`ResetRefreshTimer`).
+    private func armResetTimer() {
         guard isStarted else { return }
-        let windows = (gemini?.windows ?? []) + (antigravity?.windows ?? [])
-        guard let nextReset = StoreRules.nextReset(of: windows, now: Date()) else { return }
-        let timer = Timer(fire: nextReset, interval: 0, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resetTimerFired() }
+        resetTimer.arm()
+    }
+
+    /// `ResetRefreshTimer`'s one-shot timers.
+    private static func startMainTimer(at date: Date, _ action: @escaping @MainActor () -> Void) -> @MainActor () -> Void {
+        let timer = Timer(fire: date, interval: 0, repeats: false) { _ in
+            MainActor.assumeIsolated { action() }
         }
         // Small: the status item and the popover re-render on this tick, not on their own clocks.
         timer.tolerance = 1
         RunLoop.main.add(timer, forMode: .common)
-        resetTimer = timer
-    }
-
-    private func resetTimerFired() {
-        resetTimer = nil
-        // Re-render now: the window that just reset stops counting even if the refresh fails.
-        objectWillChange.send()
-        resetRefreshTask?.cancel()
-        resetRefreshTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(StoreRules.resetRefreshDelay))
-            guard !Task.isCancelled else { return }
-            self?.refreshAll(force: false)
-        }
-        // Arms the next reset (the one that just passed is ignored now); a successful refresh re-arms it again.
-        scheduleResetRefresh()
+        return { timer.invalidate() }
     }
 
     private func observeWake() {
@@ -830,7 +832,7 @@ final class UsageStore: ObservableObject {
         if gemini != nil, geminiIdentity != geminiInputs {
             clearGeminiData(error: nil)
         }
-        guard geminiPasses.needsPass(for: geminiInputs) else { return }
+        guard geminiGate.needsPass else { return }
         startGeminiRefresh(rerunIfBusy: true)
     }
 
@@ -839,12 +841,12 @@ final class UsageStore: ObservableObject {
         if antigravityAvailable {
             antigravityUnusableReason = nil
         }
-        guard antigravityPasses.needsPass(for: antigravityInputs) else { return }
+        guard antigravityGate.needsPass else { return }
         startAntigravityRefresh(rerunIfBusy: true)
     }
 
     private func statusSettingsChanged() {
-        guard statusPasses.needsPass(for: statusInputs) else { return }
+        guard statusGate.needsPass else { return }
         startStatusRefresh(rerunIfBusy: true)
     }
 
@@ -893,7 +895,8 @@ final class UsageStore: ObservableObject {
         ) {
             gemini = usage
             geminiIdentity = cached.geminiIdentity
-            // Shown, but unconfirmed: the session behind it isn't known until the first refresh.
+            // Shown with the numbers it was saved with, but unverified: the session behind it isn't
+            // known until the first refresh, whose lookup decides whether it stays.
             geminiEmailLookup = StoreRules.EmailLookup(foundAt: cached.geminiEmailCheckedAt)
         }
         // Without agy the popover hides the section, so its old numbers must not reappear elsewhere.
@@ -904,17 +907,23 @@ final class UsageStore: ObservableObject {
             status = cached.status
         }
         lastRefresh = cached.lastRefresh
-        scheduleResetRefresh()
+        armResetTimer()
     }
 
     /// Only the started (app) store persists: previews and CLI runs must never clobber the cache.
     private func saveSnapshot() {
         guard isStarted, let url = Self.snapshotURL else { return }
+        var savedGemini = gemini
+        // A provisional e-mail may be another account's: never stored with these numbers.
+        let savesEmail = geminiEmailLookup.savesEmail
+        if !savesEmail {
+            savedGemini?.accountEmail = nil
+        }
         let snapshot = CachedSnapshot(
             version: Self.snapshotVersion,
-            gemini: gemini,
+            gemini: savedGemini,
             geminiIdentity: gemini == nil ? nil : geminiIdentity,
-            geminiEmailCheckedAt: gemini == nil ? nil : geminiEmailLookup.foundAt,
+            geminiEmailCheckedAt: gemini == nil || !savesEmail ? nil : geminiEmailLookup.foundAt,
             antigravity: antigravity,
             status: status,
             lastRefresh: lastRefresh
@@ -934,11 +943,6 @@ final class UsageStore: ObservableObject {
         if let usageError = error as? UsageError { return usageError }
         if let urlError = error as? URLError { return .network(urlError.localizedDescription) }
         return .other(error.localizedDescription)
-    }
-
-    private static func isSignedOut(_ result: Result<GeminiAppUsage, UsageError>) -> Bool {
-        if case .failure(.signedOut) = result { return true }
-        return false
     }
 }
 

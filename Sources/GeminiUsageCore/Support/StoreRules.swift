@@ -180,64 +180,120 @@ public enum StoreRules {
 
     /// The account e-mail's lookup state. The GraphQL answer has no e-mail; the /usage page does.
     public struct EmailLookup: Equatable, Sendable {
-        /// When a lookup last found the e-mail (persisted with the snapshot).
+        /// How far the e-mail on screen is known to belong to the numbers on screen.
+        public enum Standing: Equatable, Sendable {
+            /// Shown with the numbers it was saved with (restored from the snapshot), or none is
+            /// shown.
+            case unverified
+            /// Kept above fresh numbers whose session it was never checked against (the first
+            /// result after launch). It may be another account's: it stays only while the lookup
+            /// started with those numbers runs, goes if that lookup finds no e-mail, and is never
+            /// saved with them.
+            case provisional
+            /// Found for the session behind the numbers on screen.
+            case confirmed
+        }
+
+        /// When a lookup last found the e-mail on screen (persisted with the snapshot).
         public var foundAt: Date?
         /// When the latest lookup found none.
         public var failedAt: Date?
-        /// The e-mail on screen is known to belong to the current session. One restored from the
-        /// snapshot is not, until a lookup answers.
-        public var isConfirmed: Bool
+        public var standing: Standing
 
-        public init(foundAt: Date? = nil, failedAt: Date? = nil, isConfirmed: Bool = false) {
+        public init(foundAt: Date? = nil, failedAt: Date? = nil, standing: Standing = .unverified) {
             self.foundAt = foundAt
             self.failedAt = failedAt
-            self.isConfirmed = isConfirmed
+            self.standing = standing
+        }
+
+        public var isConfirmed: Bool { standing == .confirmed }
+
+        /// Whether the snapshot may store the e-mail on screen with the numbers on screen. Saved,
+        /// a provisional one would label those numbers again after the next launch.
+        public var savesEmail: Bool { standing != .provisional }
+    }
+
+    /// The account e-mail on screen and its lookup state.
+    public struct ShownEmail: Equatable, Sendable {
+        public var email: String?
+        public var lookup: EmailLookup
+
+        public init(email: String?, lookup: EmailLookup) {
+            self.email = email
+            self.lookup = lookup
         }
     }
 
     public struct EmailPlan: Equatable, Sendable {
-        /// Keep the e-mail on screen for the new numbers (they carry none of their own).
-        public var keepsShownEmail: Bool
+        /// The e-mail to show with the new numbers.
+        public var email: String?
         /// Fetch the /usage page for the e-mail now.
         public var looksUp: Bool
         public var lookup: EmailLookup
+
+        public init(email: String?, looksUp: Bool, lookup: EmailLookup) {
+            self.email = email
+            self.looksUp = looksUp
+            self.lookup = lookup
+        }
     }
 
     /// What a successful Gemini result means for the account e-mail.
-    /// - Parameter usageHasEmail: the result carries the e-mail itself (the HTML fetch path).
-    public static func planEmail(usageHasEmail: Bool, session: SessionChange, lookup: EmailLookup, now: Date) -> EmailPlan {
-        if usageHasEmail {
-            return EmailPlan(keepsShownEmail: false, looksUp: false, lookup: EmailLookup(foundAt: now, isConfirmed: true))
+    /// - Parameters:
+    ///   - usageEmail: the e-mail the result carries itself (the HTML fetch path).
+    ///   - shownEmail: the e-mail on screen with the previous numbers.
+    public static func planEmail(usageEmail: String?, shownEmail: String?, session: SessionChange, lookup: EmailLookup, now: Date) -> EmailPlan {
+        if let own = normalizedEmail(usageEmail) {
+            return EmailPlan(email: own, looksUp: false, lookup: EmailLookup(foundAt: now, standing: .confirmed))
         }
+        let retryAllowed = lookup.failedAt.map { now.timeIntervalSince($0) >= emailRetryInterval } ?? true
+        let shownEmail = normalizedEmail(shownEmail)
         switch session {
         case .switched:
-            // The e-mail on screen may be another account's: drop it and look the new one up.
-            return EmailPlan(keepsShownEmail: false, looksUp: true, lookup: EmailLookup())
-        case .unknown:
-            // Same settings as the e-mail on screen (restored or kept), but the session can't be
-            // compared: keep showing it until a lookup answers.
-            var lookup = lookup
-            lookup.isConfirmed = false
-            return EmailPlan(keepsShownEmail: true, looksUp: retryAllowed(lookup, now: now), lookup: lookup)
-        case .same:
-            let due = !lookup.isConfirmed
-                || lookup.foundAt.map { now.timeIntervalSince($0) >= emailRecheckInterval } ?? true
-            return EmailPlan(keepsShownEmail: true, looksUp: due && retryAllowed(lookup, now: now), lookup: lookup)
+            // The e-mail on screen may be another account's: drop it and look the new one up (the
+            // old session's back-off doesn't apply).
+            return EmailPlan(email: nil, looksUp: true, lookup: EmailLookup())
+        case .same where lookup.isConfirmed:
+            let due = lookup.foundAt.map { now.timeIntervalSince($0) >= emailRecheckInterval } ?? true
+            return EmailPlan(email: shownEmail, looksUp: due && retryAllowed, lookup: lookup)
+        case .same, .unknown:
+            // Nothing ties the e-mail on screen to these numbers' session (it was restored from the
+            // snapshot, or its lookup never answered): it stays only while a lookup checks it now.
+            guard retryAllowed else {
+                return EmailPlan(email: nil, looksUp: false, lookup: EmailLookup(failedAt: lookup.failedAt))
+            }
+            guard let shownEmail else {
+                return EmailPlan(email: nil, looksUp: true, lookup: EmailLookup(failedAt: lookup.failedAt))
+            }
+            return EmailPlan(
+                email: shownEmail,
+                looksUp: true,
+                lookup: EmailLookup(foundAt: lookup.foundAt, failedAt: lookup.failedAt, standing: .provisional)
+            )
         }
     }
 
-    /// The lookup state after a lookup: `found` when the page named an e-mail.
-    public static func emailLookupFinished(found: Bool, lookup: EmailLookup, now: Date) -> EmailLookup {
-        guard found else {
+    /// The e-mail on screen after a lookup.
+    /// - Parameter pageEmail: the e-mail the /usage page named; nil when the lookup failed
+    ///   (offline, rate limited) or the page named none (it changed).
+    public static func emailLookupFinished(pageEmail: String?, shownEmail: String?, lookup: EmailLookup, now: Date) -> ShownEmail {
+        if let found = normalizedEmail(pageEmail) {
+            return ShownEmail(email: found, lookup: EmailLookup(foundAt: now, standing: .confirmed))
+        }
+        if lookup.isConfirmed {
+            // A failed re-check under the same session: its e-mail still holds.
             var failed = lookup
             failed.failedAt = now
-            return failed
+            return ShownEmail(email: normalizedEmail(shownEmail), lookup: failed)
         }
-        return EmailLookup(foundAt: now, isConfirmed: true)
+        // Nothing confirmed the e-mail kept for these numbers, and it may be another account's
+        // (signed out and in again while the app wasn't running): it goes until a retry finds one.
+        return ShownEmail(email: nil, lookup: EmailLookup(failedAt: now))
     }
 
-    private static func retryAllowed(_ lookup: EmailLookup, now: Date) -> Bool {
-        lookup.failedAt.map { now.timeIntervalSince($0) >= emailRetryInterval } ?? true
+    private static func normalizedEmail(_ email: String?) -> String? {
+        guard let trimmed = email?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
     }
 
     // MARK: - Antigravity

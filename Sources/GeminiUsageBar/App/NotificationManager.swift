@@ -46,7 +46,8 @@ final class NotificationManager: NSObject {
     }
 
     /// Threshold crossings (settings.notificationThresholds) per window id, plus "limit reset"
-    /// notifications. `sourceName` prefixes the title, e.g. "Gemini app", "Antigravity".
+    /// notifications. `sourceName` prefixes the title, e.g. "Antigravity (Gemini)". The Gemini app
+    /// windows go through `evaluateGemini` (their memory has an owner).
     func evaluate(windows: [UsageWindow], sourceName: String) {
         guard !windows.isEmpty else { return }
         let now = Date()
@@ -61,7 +62,33 @@ final class NotificationManager: NSObject {
         if outcome.memory != stored {
             saveWindowMemory(outcome.memory)
         }
-        for event in outcome.events {
+        deliver(outcome.events, sourceName: sourceName, now: now)
+    }
+
+    /// The Gemini app windows of `owner`, the credential identity (source, account index, browser
+    /// profile) that produced them. The memory of `scope` is forgotten first (its session changed),
+    /// then `owner` becomes the memory's owner: the previous owner's memory is set aside (the last
+    /// `NotificationOwnerMemory.defaultLimit` accounts are kept) and `owner`'s own comes back,
+    /// silently, before the windows are compared with it. So one account's usage is never compared
+    /// with another's, and returning to an account doesn't repeat its alerts.
+    func evaluateGemini(windows: [UsageWindow], owner: String, forgetting scope: NotificationOwnerMemory.Scope?) {
+        let now = Date()
+        let state = loadOwnerState()
+        let outcome = NotificationOwnerMemory.evaluate(
+            state,
+            windows: windows,
+            owner: owner,
+            forgetting: scope,
+            thresholds: settings.notificationThresholds,
+            now: now,
+            windowPrefix: NotificationRules.geminiWindowPrefix
+        )
+        saveOwnerState(outcome.state, replacing: state)
+        deliver(outcome.events, sourceName: "Gemini app", now: now)
+    }
+
+    private func deliver(_ events: [NotificationRules.UsageEvent], sourceName: String, now: Date) {
+        for event in events {
             switch event {
             case let .thresholdCrossed(window, threshold, percent):
                 guard settings.usageNotificationsEnabled else { continue }
@@ -149,18 +176,6 @@ final class NotificationManager: NSObject {
     }
 
     // MARK: - Memory
-
-    /// Makes `owner`, the credential identity (source, account index, browser profile) that
-    /// produced the usage about to be evaluated, the owner of the Gemini app windows' memory: the
-    /// previous owner's memory is set aside (the last `NotificationOwnerMemory.defaultLimit`
-    /// accounts are kept) and `owner`'s own comes back, silently. So one account's usage is never
-    /// compared with another's, and returning to an account doesn't repeat its alerts.
-    /// Call before `evaluate` with the Gemini app windows.
-    func bindGeminiWindows(to owner: String) {
-        let state = loadOwnerState()
-        let bound = NotificationOwnerMemory.bind(state, to: owner, windowPrefix: NotificationRules.geminiWindowPrefix)
-        saveOwnerState(bound, replacing: state)
-    }
 
     /// Forgets the Gemini app windows' memory of the accounts in `scope`, silently: their
     /// credentials were replaced or removed, or their session changed, so the next usage under

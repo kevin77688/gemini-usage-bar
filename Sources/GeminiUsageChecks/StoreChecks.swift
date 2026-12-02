@@ -1,21 +1,27 @@
 import Foundation
 import GeminiUsageCore
 
-// Checks for the decisions behind UsageStore, its views and the CLI, kept in GeminiUsageCore
-// (StoreRules, NotificationOwnerMemory, CommandLineRules) so they can be checked here: the reset
-// rule every surface shares, the menu bar number, reruns after settings changes, the cached
-// snapshot's identity gate, the account e-mail lookup, the agy lookup message, the per-account
-// notification memory and the CLI's argument rules. Deterministic: fixed clocks, no network,
-// no UserDefaults, no credentials.
+// Checks for the decisions and the async wiring behind UsageStore, its views and the CLI, kept in
+// GeminiUsageCore (StoreRules, StoreWiring, NotificationOwnerMemory, CommandLineRules) so they can
+// be checked here: the reset rule every surface shares, the menu bar number, reruns after settings
+// changes, the refresh gate (credentials epoch, inputs, cancellation), a Gemini pass with a change
+// injected at each of its awaits, the cached snapshot's identity gate, the account e-mail lookup,
+// the agy lookup message, the per-account notification memory and the order of the Gemini
+// notification step, the reset timer on a fake clock, and the CLI's argument rules.
+// Deterministic: fake clocks and fake steps, no network, no UserDefaults, no credentials.
 enum StoreChecks {
     static func run(_ t: CheckRunner) {
         resetRule(t)
+        resetTimer(t)
         menuBarFraction(t)
         settingsReruns(t)
+        refreshGate(t)
+        geminiPass(t)
         geminiIdentity(t)
         accountEmail(t)
         agyLookup(t)
         perAccountMemory(t)
+        geminiNotificationStep(t)
         commandLine(t)
     }
 
@@ -67,6 +73,100 @@ enum StoreChecks {
                                                now: now), soon, "earliest reset ahead; past and unknown ones ignored")
             t.expectEqual(StoreRules.nextReset(of: [window(30, resetsAt: now)], now: now), nil, "a reset at `now` has happened")
             t.expectEqual(StoreRules.nextReset(of: [], now: now), nil)
+        }
+    }
+
+    // MARK: - Reset timer (fake clock)
+
+    static func resetTimer(_ t: CheckRunner) {
+        t.suite("Store: reset timer") {
+            MainActor.assumeIsolated {
+                let delay = StoreRules.resetRefreshDelay
+                let fiveHourReset = now.addingTimeInterval(600)
+                let weeklyReset = now.addingTimeInterval(7200)
+                let clock = FakeTimers(now: now)
+                let log = ResetLog()
+                let timer = log.timer(clock)
+                log.windows = [
+                    window(40, id: "gemini.fiveHour", kind: .fiveHour, resetsAt: fiveHourReset),
+                    window(70, resetsAt: weeklyReset),
+                    window(95, id: "antigravity.claude-weekly", resetsAt: now.addingTimeInterval(-5)),
+                    window(10, id: "antigravity.gemini-weekly", resetsAt: nil),
+                ]
+                timer.arm()
+                t.expectEqual(timer.armedReset, fiveHourReset, "armed for the earliest reset ahead")
+                t.expectEqual(clock.pending, [fiveHourReset], "one timer; past and unknown resets ignored")
+                timer.arm()
+                t.expectEqual(clock.pending, [fiveHourReset], "re-arming replaces the timer")
+
+                clock.advance(to: fiveHourReset.addingTimeInterval(-1))
+                t.expectEqual(log.renders, [], "nothing before the reset")
+                clock.advance(to: fiveHourReset)
+                t.expectEqual(log.renders, [fiveHourReset], "at the reset time the surfaces re-render (the window stops counting)")
+                t.expectEqual(log.refreshes, [], "no refresh at the reset itself")
+                t.expectEqual(timer.pendingRefresh, fiveHourReset.addingTimeInterval(delay))
+                t.expectEqual(timer.armedReset, weeklyReset, "the next reset is armed, not the one that passed")
+                t.expectEqual(clock.pending, [fiveHourReset.addingTimeInterval(delay), weeklyReset])
+                clock.advance(to: fiveHourReset.addingTimeInterval(delay - 1))
+                t.expectEqual(log.refreshes, [])
+                clock.advance(to: fiveHourReset.addingTimeInterval(delay))
+                t.expectEqual(log.refreshes, [fiveHourReset.addingTimeInterval(delay)], "new numbers fetched 30 s after the reset")
+                t.expectEqual(timer.pendingRefresh, nil)
+                t.expectEqual(log.renders.count, 1, "the refresh doesn't re-render by itself")
+
+                // The refresh brought the window's next reset: armed again, still one timer.
+                log.windows[0] = window(3, id: "gemini.fiveHour", kind: .fiveHour, resetsAt: fiveHourReset.addingTimeInterval(5 * 3600))
+                timer.arm()
+                t.expectEqual(clock.pending, [weeklyReset])
+                timer.stop()
+                t.expectEqual(clock.pending, [], "stopped: no timers")
+                clock.advance(to: weeklyReset.addingTimeInterval(3600))
+                t.expectEqual(log.renders.count, 1)
+                t.expectEqual(log.refreshes.count, 1)
+            }
+            MainActor.assumeIsolated {
+                // Resets 10 s apart: a re-render at each, one refresh 30 s after the later one.
+                let first = now.addingTimeInterval(60)
+                let clock = FakeTimers(now: now)
+                let log = ResetLog()
+                let timer = log.timer(clock)
+                log.windows = [window(80, id: "gemini.fiveHour", kind: .fiveHour, resetsAt: first),
+                               window(90, id: "antigravity.gemini-5h", kind: .fiveHour, resetsAt: first.addingTimeInterval(10))]
+                timer.arm()
+                clock.advance(to: first.addingTimeInterval(3600))
+                t.expectEqual(log.renders, [first, first.addingTimeInterval(10)])
+                t.expectEqual(log.refreshes, [first.addingTimeInterval(10 + StoreRules.resetRefreshDelay)])
+                t.expectEqual(clock.pending, [])
+            }
+            MainActor.assumeIsolated {
+                // The timer fires a hair early by the clock: the reset that fired isn't armed again.
+                let reset = now.addingTimeInterval(60)
+                let clock = FakeTimers(now: now)
+                clock.firingOffset = -0.5
+                let log = ResetLog()
+                let timer = log.timer(clock)
+                log.windows = [window(80, resetsAt: reset)]
+                timer.arm()
+                clock.advance(to: reset)
+                t.expectEqual(log.renders.count, 1, "one re-render")
+                t.expectEqual(timer.armedReset, nil, "nothing left to arm")
+                t.expectEqual(timer.pendingRefresh, reset.addingTimeInterval(StoreRules.resetRefreshDelay),
+                              "the refresh counts from the reset time")
+            }
+            MainActor.assumeIsolated {
+                // The Mac slept through the reset: the timer fires on wake, the refresh follows 30 s later.
+                let reset = now.addingTimeInterval(60)
+                let wake = reset.addingTimeInterval(3600)
+                let clock = FakeTimers(now: now)
+                clock.firingOffset = 3600
+                let log = ResetLog()
+                let timer = log.timer(clock)
+                log.windows = [window(80, resetsAt: reset)]
+                timer.arm()
+                clock.advance(to: reset)
+                t.expectEqual(log.renders, [wake])
+                t.expectEqual(timer.pendingRefresh, wake.addingTimeInterval(StoreRules.resetRefreshDelay))
+            }
         }
     }
 
@@ -128,6 +228,162 @@ enum StoreChecks {
         }
     }
 
+    // MARK: - Refresh gate
+
+    static func refreshGate(_ t: CheckRunner) {
+        t.suite("Store: refresh gate (credentials, inputs, cancellation)") {
+            MainActor.assumeIsolated {
+                let settings = FakeInputs("on|webLogin|0")
+                let gate = RefreshGate { settings.value }
+                t.expect(gate.needsPass, "nothing fetched yet")
+                let (first, changed) = gate.begin()
+                t.expect(!changed, "first pass: no earlier inputs")
+                t.expectEqual(first.inputs, "on|webLogin|0")
+                t.expect(gate.isCurrent(first))
+                t.expect(gate.keeps(first))
+                t.expect(!gate.needsPass, "same inputs: a no-op change")
+
+                // New credentials under unchanged settings (a pasted cookie, a new sign-in).
+                gate.credentialsReplaced()
+                t.expect(!gate.isCurrent(first), "a pass started before new credentials is stale")
+                t.expect(!gate.keeps(first))
+                t.expect(gate.needsPass, "its dropped result is recorded")
+                let (second, sameInputs) = gate.begin()
+                t.expect(!sameInputs)
+                t.expect(gate.keeps(second), "a pass started after them counts")
+                t.expect(!gate.needsPass)
+
+                // Other settings.
+                settings.value = "on|webLogin|1"
+                t.expect(!gate.isCurrent(second), "other account: stale")
+                t.expect(gate.needsPass)
+                settings.value = "on|webLogin|0"
+                t.expect(gate.isCurrent(second), "changed and back before the await returned: the result is still A's")
+                settings.value = "off|webLogin|0"
+                t.expect(!gate.keeps(second), "source turned off: stale")
+                settings.value = "on|webLogin|0"
+                t.expect(gate.needsPass, "back at A after A's result was dropped: a new pass (R2-5)")
+                let (third, changedBack) = gate.begin()
+                t.expect(!changedBack, "same inputs as the dropped pass")
+                t.expect(gate.keeps(third))
+            }
+
+            let stepped = onMainActor { () -> [String] in
+                var log: [String] = []
+                let settings = FakeInputs("A")
+                let gate = RefreshGate { settings.value }
+                let (ticket, _) = gate.begin()
+                func outcome(_ operation: () async -> String) async -> String {
+                    (try? await gate.step(ticket, operation)) ?? "dropped"
+                }
+                log.append(await outcome { await Task.yield(); return "kept" })
+                log.append(await outcome { settings.value = "B"; await Task.yield(); return "B's" })
+                log.append(gate.needsPass ? "rerun B" : "no rerun")
+                settings.value = "A"
+                log.append(gate.needsPass ? "rerun A" : "no rerun")
+                let (fresh, _) = gate.begin()
+                log.append((try? await gate.step(fresh) { () async -> String in
+                    gate.credentialsReplaced()
+                    return "old credentials"
+                }) ?? "dropped")
+                let (latest, _) = gate.begin()
+                log.append((try? await gate.step(latest) { () async -> String in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return "cancelled"
+                }) ?? "dropped")
+                return log
+            }
+            t.expectEqual(stepped, ["kept", "dropped", "rerun B", "rerun A", "dropped", "dropped"],
+                          "step: the gate after the await (inputs, credentials, cancellation)")
+        }
+    }
+
+    // MARK: - Gemini app pass (a change at every await)
+
+    static func geminiPass(_ t: CheckRunner) {
+        t.suite("Store: Gemini pass drops what follows a change at any await") {
+            typealias App = FakeGeminiApp
+            let usage = gemini(fiveHour: nil, weekly: window(40))
+            let signedOut = UsageError.signedOut("Sign in again.")
+            let email = App.pageEmailFixture
+            let scenarios: [PassScenario] = [
+                PassScenario("usage, then the e-mail", setup: { $0.answers = [.success(usage)] },
+                             awaits: ["resolve", "fetch(first)", "lookUp(first)"],
+                             effects: ["started", "usage(first)", "email(\(email))"]),
+                PassScenario("usage, no e-mail lookup due", setup: { $0.answers = [.success(usage)]; $0.looksUpEmail = false },
+                             awaits: ["resolve", "fetch(first)"],
+                             effects: ["started", "usage(first)"]),
+                PassScenario("no credentials", setup: { $0.resolved = .failure(.notConfigured) },
+                             awaits: ["resolve"],
+                             effects: ["started", "error(\(UsageError.notConfigured))"]),
+                PassScenario("fetch fails", setup: { $0.answers = [.failure(.rateLimited)] },
+                             awaits: ["resolve", "fetch(first)"],
+                             effects: ["started", "error(\(UsageError.rateLimited))"]),
+                PassScenario("signed out, no web session to renew", setup: { $0.answers = [.failure(signedOut)] },
+                             awaits: ["resolve", "fetch(first)"],
+                             effects: ["started", "error(\(signedOut))"]),
+                PassScenario("signed out, web session renewed", setup: {
+                    $0.recoversWebSession = true
+                    $0.answers = [.failure(signedOut), .success(usage)]
+                }, awaits: ["resolve", "fetch(first)", "renew", "renewed", "fetch(renewed)", "lookUp(renewed)"],
+                   effects: ["started", "recovery(true)", "usage(renewed)", "email(\(email))"]),
+                PassScenario("signed out, renewal fails", setup: {
+                    $0.recoversWebSession = true
+                    $0.renews = false
+                    $0.answers = [.failure(signedOut)]
+                }, awaits: ["resolve", "fetch(first)", "renew"],
+                   effects: ["started", "recovery(false)", "error(\(signedOut))"]),
+                PassScenario("signed out, renewed without cookies", setup: {
+                    $0.recoversWebSession = true
+                    $0.renewed = nil
+                    $0.answers = [.failure(signedOut)]
+                }, awaits: ["resolve", "fetch(first)", "renew", "renewed"],
+                   effects: ["started", "recovery(false)", "error(\(signedOut))"]),
+                PassScenario("signed out, still signed out after renewal", setup: {
+                    $0.recoversWebSession = true
+                    $0.answers = [.failure(signedOut), .failure(signedOut)]
+                }, awaits: ["resolve", "fetch(first)", "renew", "renewed", "fetch(renewed)"],
+                   effects: ["started", "recovery(false)", "error(\(signedOut))"]),
+                PassScenario("source off", setup: { $0.sourceOn = false }, awaits: [], effects: ["started"]),
+            ]
+
+            let results = onMainActor { () -> [PassScenario.Outcome] in
+                var results: [PassScenario.Outcome] = []
+                for scenario in scenarios {
+                    results.append(await scenario.run(interruption: nil))
+                    for index in scenario.awaits.indices {
+                        for change in App.Change.allCases {
+                            results.append(await scenario.run(interruption: (index, change)))
+                        }
+                    }
+                }
+                return results
+            }
+            guard let results else {
+                t.expect(false, "the passes didn't finish")
+                return
+            }
+            let expectedRuns = scenarios.reduce(0) { $0 + 1 + $1.awaits.count * App.Change.allCases.count }
+            t.expectEqual(results.count, expectedRuns)
+            for result in results {
+                let scenario = result.scenario
+                guard let interruption = result.interruption else {
+                    t.expectEqual(result.awaits, scenario.awaits, "\(scenario.name): steps")
+                    t.expectEqual(result.effects, scenario.effects, "\(scenario.name): effects")
+                    t.expect(!result.needsPass, "\(scenario.name): a pass that finished needs no rerun")
+                    continue
+                }
+                let place = "\(scenario.name), \(interruption.change) at \(scenario.awaits[interruption.at])"
+                // The gate follows every await: nothing reaches the screen after the change, and
+                // nothing else is awaited.
+                t.expectEqual(result.lateEffects, [], "\(place): nothing shown after the change")
+                t.expectEqual(result.awaits, Array(scenario.awaits.prefix(interruption.at + 1)), "\(place): the pass stops")
+                t.expect(scenario.effects.starts(with: result.effects), "\(place): only what was shown before the change")
+                t.expect(result.needsPass, "\(place): the dropped result is recorded, so A → B → A reruns")
+            }
+        }
+    }
+
     // MARK: - Identity and the cached snapshot
 
     static func geminiIdentity(_ t: CheckRunner) {
@@ -162,58 +418,94 @@ enum StoreChecks {
     static func accountEmail(_ t: CheckRunner) {
         t.suite("Store: account e-mail lookup") {
             typealias Lookup = StoreRules.EmailLookup
+            typealias Shown = StoreRules.ShownEmail
             let plan = StoreRules.planEmail
             let finished = StoreRules.emailLookupFinished
             let minute: TimeInterval = 60
+            let retry = StoreRules.emailRetryInterval
+            let recheckAfter = StoreRules.emailRecheckInterval
+            let alice = "alice.fake@example.com"
+            let bob = "bob.fake@example.com"
 
             t.expectEqual(StoreRules.sessionChange(previous: nil, current: "a1"), .unknown)
             t.expectEqual(StoreRules.sessionChange(previous: "a1", current: "a1"), .same)
             t.expectEqual(StoreRules.sessionChange(previous: "a1", current: "b2"), .switched)
 
-            // Launch: the snapshot's e-mail stays on screen while its session is verified (R2-6).
+            // Launch: Alice's e-mail comes back with the numbers it was saved with, and is saved
+            // with them as is (a launch while offline keeps it).
             let restored = Lookup(foundAt: now.addingTimeInterval(-3600))
-            let launch = plan(false, .unknown, restored, now)
-            t.expect(launch.keepsShownEmail, "restored e-mail kept until a lookup answers")
-            t.expect(launch.looksUp, "unknown session: verified once")
-            t.expect(!launch.lookup.isConfirmed)
+            t.expectEqual(restored.standing, .unverified)
+            t.expect(restored.savesEmail, "the restored pair is kept in the snapshot")
 
-            // The lookup fails: the e-mail stays, and the page isn't fetched on every refresh.
-            let failed = finished(false, launch.lookup, now)
-            t.expectEqual(failed.foundAt, restored.foundAt, "no stamp without an e-mail")
-            t.expectEqual(failed.failedAt, now)
-            let nextMinute = plan(false, .same, failed, now.addingTimeInterval(minute))
-            t.expect(nextMinute.keepsShownEmail, "still shown")
+            // The first fresh numbers: their session can't be compared with Alice's (R2-6).
+            let launch = plan(nil, alice, .unknown, restored, now)
+            t.expectEqual(launch.email, alice, "kept while its lookup runs")
+            t.expect(launch.looksUp, "verified at once")
+            t.expectEqual(launch.lookup.standing, .provisional)
+            t.expect(!launch.lookup.savesEmail, "never saved with the new numbers")
+
+            // The lookup confirms it, or finds whoever is signed in now.
+            t.expectEqual(finished("  \(alice)\n", alice, launch.lookup, now),
+                          Shown(email: alice, lookup: Lookup(foundAt: now, standing: .confirmed)))
+            t.expectEqual(finished(bob, alice, launch.lookup, now).email, bob, "Bob signed in meanwhile: his e-mail")
+
+            // Alice signed out and Bob in while the app wasn't running, and the lookup finds no
+            // e-mail (offline, rate limited, page changed): Alice's e-mail must not label Bob's
+            // numbers, on screen or in the snapshot (R2 regression).
+            let unverified = finished(nil, alice, launch.lookup, now)
+            t.expectEqual(unverified, Shown(email: nil, lookup: Lookup(failedAt: now)), "an unconfirmed e-mail goes")
+            t.expectEqual(finished(" ", alice, launch.lookup, now).email, nil, "a blank e-mail is none")
+            let nextMinute = plan(nil, unverified.email, .same, unverified.lookup, now.addingTimeInterval(minute))
+            t.expectEqual(nextMinute.email, nil, "it doesn't come back")
             t.expect(!nextMinute.looksUp, "no retry a minute later")
-            t.expect(plan(false, .same, failed, now.addingTimeInterval(StoreRules.emailRetryInterval)).looksUp,
-                     "retried after the back-off, not after 6 h")
+            let retried = plan(nil, nil, .same, unverified.lookup, now.addingTimeInterval(retry))
+            t.expect(retried.looksUp, "retried after the back-off, not after 6 h")
+            t.expectEqual(finished(bob, nil, retried.lookup, now.addingTimeInterval(retry)).lookup.standing, .confirmed)
+            t.expectEqual(finished(nil, nil, retried.lookup, now.addingTimeInterval(retry)).lookup,
+                          Lookup(failedAt: now.addingTimeInterval(retry)), "a failed retry backs off again")
 
-            // Found: confirmed, re-checked every 6 h.
-            let found = finished(true, failed, now)
-            t.expectEqual(found, Lookup(foundAt: now, failedAt: nil, isConfirmed: true))
-            t.expect(!plan(false, .same, found, now.addingTimeInterval(5 * 3600)).looksUp, "confirmed: no lookup before 6 h")
-            let recheck = plan(false, .same, found, now.addingTimeInterval(StoreRules.emailRecheckInterval))
-            t.expect(recheck.looksUp && recheck.keepsShownEmail, "re-checked after 6 h, shown meanwhile")
-            let recheckFailed = finished(false, recheck.lookup, now.addingTimeInterval(StoreRules.emailRecheckInterval))
-            t.expect(recheckFailed.isConfirmed, "a failed re-check keeps the confirmed e-mail")
-            t.expect(!plan(false, .same, recheckFailed, now.addingTimeInterval(StoreRules.emailRecheckInterval + minute)).looksUp,
+            // A provisional e-mail whose lookup was dropped (settings changed and back meanwhile):
+            // the next numbers keep it only while a lookup runs.
+            let again = plan(nil, alice, .same, launch.lookup, now.addingTimeInterval(minute))
+            t.expectEqual(again.email, alice)
+            t.expect(again.looksUp)
+            t.expectEqual(again.lookup.standing, .provisional)
+            let backedOff = plan(nil, alice, .unknown, Lookup(failedAt: now), now.addingTimeInterval(minute))
+            t.expectEqual(backedOff, StoreRules.EmailPlan(email: nil, looksUp: false, lookup: Lookup(failedAt: now)),
+                          "an e-mail that can't be checked now isn't shown")
+
+            // Confirmed: kept and saved, re-checked every 6 h.
+            let found = Lookup(foundAt: now, standing: .confirmed)
+            t.expect(found.savesEmail)
+            let fiveHours = plan(nil, alice, .same, found, now.addingTimeInterval(5 * 3600))
+            t.expectEqual(fiveHours.email, alice)
+            t.expect(!fiveHours.looksUp, "confirmed: no lookup before 6 h")
+            let recheck = plan(nil, alice, .same, found, now.addingTimeInterval(recheckAfter))
+            t.expect(recheck.looksUp, "re-checked after 6 h")
+            t.expectEqual(recheck.email, alice, "shown meanwhile")
+            let recheckFailed = finished(nil, alice, recheck.lookup, now.addingTimeInterval(recheckAfter))
+            t.expectEqual(recheckFailed.email, alice, "a failed re-check under the same session keeps the confirmed e-mail")
+            t.expect(recheckFailed.lookup.isConfirmed)
+            t.expect(!plan(nil, alice, .same, recheckFailed.lookup, now.addingTimeInterval(recheckAfter + minute)).looksUp,
                      "and backs off too")
+            let confirmedUnknown = plan(nil, alice, .unknown, found, now)
+            t.expectEqual(confirmedUnknown.lookup.standing, .provisional, "with no session to compare, even a confirmed e-mail is checked again")
 
             // Another session under the same settings: maybe another account.
-            let switched = plan(false, .switched, found, now)
-            t.expect(!switched.keepsShownEmail, "the previous session's e-mail is dropped")
-            t.expect(switched.looksUp)
-            t.expectEqual(switched.lookup, Lookup())
-            let switchedBackoff = plan(false, .switched, Lookup(failedAt: now), now)
-            t.expect(switchedBackoff.looksUp, "a new session ignores the old session's back-off")
+            let switched = plan(nil, alice, .switched, found, now)
+            t.expectEqual(switched, StoreRules.EmailPlan(email: nil, looksUp: true, lookup: Lookup()),
+                          "the previous session's e-mail is dropped and looked up again")
+            t.expect(plan(nil, nil, .switched, Lookup(failedAt: now), now).looksUp, "a new session ignores the old session's back-off")
 
             // The usage carries its own e-mail (HTML path): nothing to look up.
-            let own = plan(true, .switched, Lookup(), now)
-            t.expect(!own.keepsShownEmail && !own.looksUp)
-            t.expectEqual(own.lookup, Lookup(foundAt: now, failedAt: nil, isConfirmed: true))
+            t.expectEqual(plan(" \(bob)", alice, .unknown, restored, now),
+                          StoreRules.EmailPlan(email: bob, looksUp: false, lookup: Lookup(foundAt: now, standing: .confirmed)))
 
             // Data cleared (other account): no e-mail known, looked up at once.
-            let cleared = plan(false, .unknown, Lookup(), now)
+            let cleared = plan(nil, nil, .unknown, Lookup(), now)
             t.expect(cleared.looksUp)
+            t.expectEqual(cleared.email, nil)
+            t.expectEqual(cleared.lookup.standing, .unverified)
         }
     }
 
@@ -333,6 +625,50 @@ enum StoreChecks {
         }
     }
 
+    /// `NotificationManager.evaluateGemini` is this one function: the store can't evaluate one
+    /// account's usage before binding it, or before forgetting what a session change invalidated.
+    static func geminiNotificationStep(_ t: CheckRunner) {
+        t.suite("Store: Gemini notification step (forget, bind, evaluate)") {
+            typealias State = NotificationOwnerMemory.State
+            let zero = "browser|0|chrome:Default"
+            let one = "browser|1|chrome:Default"
+            let antigravity = NotificationRules.WindowMemory(notifiedThreshold: 50, peakPercent: 60, resetsAt: nil)
+            func step(_ state: State, _ percent: Int?, owner: String, forgetting scope: NotificationOwnerMemory.Scope? = nil)
+                -> (state: State, events: [NotificationRules.UsageEvent]) {
+                NotificationOwnerMemory.evaluate(
+                    state,
+                    windows: percent.map { [window($0)] } ?? [],
+                    owner: owner,
+                    forgetting: scope,
+                    thresholds: [25, 50, 75, 90],
+                    now: now,
+                    windowPrefix: NotificationRules.geminiWindowPrefix
+                )
+            }
+            let crossed90 = NotificationRules.UsageEvent.thresholdCrossed(window: window(93), threshold: 90, percent: 93)
+
+            var outcome = step(State(memory: ["antigravity.gemini-weekly": antigravity], owner: nil, parked: []), 93, owner: zero)
+            t.expectEqual(outcome.events, [crossed90])
+            outcome = step(outcome.state, 10, owner: one)
+            t.expectEqual(outcome.events, [], "account 1 at 10% right after account 0 at 93%: bound first, no false 'limit reset'")
+            t.expectEqual(outcome.state.owner, one)
+            outcome = step(outcome.state, 93, owner: zero)
+            t.expectEqual(outcome.events, [], "back on account 0 at 93%: its alert isn't repeated")
+            t.expectEqual(outcome.state.memory["antigravity.gemini-weekly"], antigravity, "other sources' memory untouched")
+
+            // The browser's session changed: forgotten before the evaluation, so the account starts over.
+            outcome = step(outcome.state, 93, owner: zero, forgetting: .credential(ofIdentity: zero))
+            t.expectEqual(outcome.events, [crossed90], "a new session's usage is announced afresh")
+            t.expect(!outcome.state.parked.contains { $0.owner == one }, "account 1 of the same profile is forgotten too")
+
+            // No windows (a plan without limits): still bound, nothing announced.
+            let empty = step(outcome.state, nil, owner: one)
+            t.expectEqual(empty.events, [])
+            t.expectEqual(empty.state.owner, one)
+            t.expectEqual(empty.state.parked.first?.owner, zero, "account 0's memory set aside")
+        }
+    }
+
     // MARK: - Command line
 
     static func commandLine(_ t: CheckRunner) {
@@ -398,5 +734,248 @@ enum StoreChecks {
             t.expectEqual(masked("@example.com"), "(hidden)")
             t.expectEqual(masked(""), "(hidden)")
         }
+    }
+}
+
+// MARK: - Main actor
+
+extension StoreChecks {
+    /// Runs `body` as a main-actor task and turns the main run loop until it finishes. The checks
+    /// run on the main thread, so waiting on a semaphore here would starve the main actor. nil when
+    /// it didn't finish within `timeout` (a hang fails the check instead of blocking the run).
+    static func onMainActor<T>(timeout: TimeInterval = 20, _ body: @escaping @MainActor () async -> T) -> T? {
+        let box = MainActorBox<T>()
+        Task { @MainActor in
+            box.value = await body()
+            box.isDone = true
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while !box.isDone, Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        return box.value
+    }
+}
+
+/// Only touched on the main thread (the main-actor task and the run loop turning it).
+private final class MainActorBox<T>: @unchecked Sendable {
+    var value: T?
+    var isDone = false
+}
+
+// MARK: - Fakes
+
+/// Settings a `RefreshGate` reads.
+@MainActor
+final class FakeInputs {
+    var value: String
+
+    init(_ value: String) {
+        self.value = value
+    }
+}
+
+/// The app side of a Gemini pass: scripted answers, recorded steps and effects, and one change
+/// (new credentials, other settings, cancellation) injected while a chosen await is suspended.
+@MainActor
+final class FakeGeminiApp: GeminiPassEnvironment {
+    enum Change: CaseIterable {
+        case newCredentials, otherSettings, cancelled
+    }
+
+    nonisolated static let defaultInputs = "on|webLogin|0"
+    nonisolated static let pageEmailFixture = "someone.fake@example.com"
+
+    var inputs = FakeGeminiApp.defaultInputs
+    lazy var gate = RefreshGate { [unowned self] in self.inputs }
+    var recoversWebSession = false
+    var sourceOn = true
+    var resolved: Result<GeminiCredentials, UsageError> = .success(FakeGeminiApp.credentials("first"))
+    /// Answers of the usage fetches, in order.
+    var answers: [Result<GeminiAppUsage, UsageError>] = []
+    var renews = true
+    var renewed: GeminiCredentials? = FakeGeminiApp.credentials("renewed")
+    var looksUpEmail = true
+    /// The change and the index of the await (0-based) it happens during.
+    var interruption: (at: Int, change: Change)?
+
+    private(set) var awaits: [String] = []
+    private(set) var effects: [String] = []
+    /// Effects after the injected change: the pass must not show anything any more.
+    private(set) var lateEffects: [String] = []
+    private var changed = false
+
+    /// Not a real cookie: the name says which credentials a step used.
+    static func credentials(_ name: String) -> GeminiCredentials {
+        GeminiCredentials(cookieHeader: name, userAgent: "fake")
+    }
+
+    private func suspend(_ step: String) async {
+        await Task.yield()
+        if let interruption, interruption.at == awaits.count {
+            changed = true
+            switch interruption.change {
+            case .newCredentials:
+                gate.credentialsReplaced()
+            case .otherSettings:
+                inputs = "on|webLogin|1"
+            case .cancelled:
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        awaits.append(step)
+    }
+
+    private func record(_ effect: String) {
+        effects.append(effect)
+        if changed {
+            lateEffects.append(effect)
+        }
+    }
+
+    func passStarted(inputsChanged: Bool) -> Bool {
+        record("started")
+        return sourceOn
+    }
+
+    func resolveCredentials() async -> Result<GeminiCredentials, UsageError> {
+        await suspend("resolve")
+        return resolved
+    }
+
+    func fetchUsage(with credentials: GeminiCredentials) async -> Result<GeminiAppUsage, UsageError> {
+        await suspend("fetch(\(credentials.cookieHeader))")
+        return answers.isEmpty ? .failure(.other("no answer scripted")) : answers.removeFirst()
+    }
+
+    func renewWebSession() async -> Bool {
+        await suspend("renew")
+        return renews
+    }
+
+    func renewedWebCredentials() async -> GeminiCredentials? {
+        await suspend("renewed")
+        return renewed
+    }
+
+    func webSessionRecoveryFinished(succeeded: Bool) {
+        record("recovery(\(succeeded))")
+    }
+
+    func show(_ error: UsageError) {
+        record("error(\(error))")
+    }
+
+    func show(_ usage: GeminiAppUsage, credentials: GeminiCredentials) -> Bool {
+        record("usage(\(credentials.cookieHeader))")
+        return looksUpEmail
+    }
+
+    func lookUpAccountEmail(with credentials: GeminiCredentials) async -> String? {
+        await suspend("lookUp(\(credentials.cookieHeader))")
+        return FakeGeminiApp.pageEmailFixture
+    }
+
+    func showLookedUpEmail(_ email: String?) {
+        record("email(\(email ?? "none"))")
+    }
+}
+
+/// One scripted Gemini pass and what it should await and show when nothing changes under it.
+struct PassScenario {
+    struct Outcome {
+        var scenario: PassScenario
+        var interruption: (at: Int, change: FakeGeminiApp.Change)?
+        var awaits: [String]
+        var effects: [String]
+        var lateEffects: [String]
+        /// After the pass, with the settings back at the pass's own.
+        var needsPass: Bool
+    }
+
+    var name: String
+    var setup: @MainActor (FakeGeminiApp) -> Void
+    var awaits: [String]
+    var effects: [String]
+
+    init(_ name: String, setup: @escaping @MainActor (FakeGeminiApp) -> Void, awaits: [String], effects: [String]) {
+        self.name = name
+        self.setup = setup
+        self.awaits = awaits
+        self.effects = effects
+    }
+
+    @MainActor
+    func run(interruption: (at: Int, change: FakeGeminiApp.Change)?) async -> Outcome {
+        let app = FakeGeminiApp()
+        setup(app)
+        app.interruption = interruption
+        // Its own task, so an injected cancellation stays with this pass.
+        await Task { @MainActor in await GeminiRefreshPass.run(app) }.value
+        // A → B → A: back at the pass's settings, a dropped result must still need a pass.
+        app.inputs = FakeGeminiApp.defaultInputs
+        return Outcome(scenario: self, interruption: interruption, awaits: app.awaits, effects: app.effects,
+                       lateEffects: app.lateEffects, needsPass: app.gate.needsPass)
+    }
+}
+
+/// A clock and one-shot timers for `ResetRefreshTimer`.
+@MainActor
+final class FakeTimers {
+    private struct Pending {
+        var date: Date
+        var action: @MainActor () -> Void
+        var live = true
+    }
+
+    var now: Date
+    /// How far from its date a timer fires by the clock (negative: the clock reads a hair early;
+    /// positive: the Mac slept through it).
+    var firingOffset: TimeInterval = 0
+    private var timers: [Pending] = []
+
+    init(now: Date) {
+        self.now = now
+    }
+
+    func start(at date: Date, _ action: @escaping @MainActor () -> Void) -> @MainActor () -> Void {
+        let index = timers.count
+        timers.append(Pending(date: date, action: action))
+        return { [weak self] in self?.timers[index].live = false }
+    }
+
+    /// When the timers still to fire are due, earliest first.
+    var pending: [Date] {
+        timers.filter(\.live).map(\.date).sorted()
+    }
+
+    /// Moves the clock to `date`, firing the due timers in order of their dates.
+    func advance(to date: Date) {
+        while let index = timers.indices
+            .filter({ timers[$0].live && timers[$0].date <= date })
+            .min(by: { timers[$0].date < timers[$1].date }) {
+            timers[index].live = false
+            now = max(now, timers[index].date.addingTimeInterval(firingOffset))
+            timers[index].action()
+        }
+        now = max(now, date)
+    }
+}
+
+/// The windows a `ResetRefreshTimer` sees, and when it re-rendered and refreshed.
+@MainActor
+final class ResetLog {
+    var windows: [UsageWindow] = []
+    private(set) var renders: [Date] = []
+    private(set) var refreshes: [Date] = []
+
+    func timer(_ clock: FakeTimers) -> ResetRefreshTimer {
+        ResetRefreshTimer(
+            now: { clock.now },
+            startTimer: { clock.start(at: $0, $1) },
+            windows: { self.windows },
+            onReset: { self.renders.append(clock.now) },
+            onRefresh: { self.refreshes.append(clock.now) }
+        )
     }
 }
