@@ -1,0 +1,13 @@
+.DS_Store
+/.build
+/.swiftpm
+/dist
+/build
+*.xcodeproj
+xcuserdata/
+DerivedData/
+.netrc
+# Never commit cookies or captured responses with real session data
+*.cookies
+cookies.txt
+captures/
