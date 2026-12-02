@@ -76,6 +76,7 @@ final class AppSettings: ObservableObject {
 
     static let refreshIntervalOptions = [1, 2, 5, 10, 15, 30]
     static let thresholdOptions = [25, 50, 75, 90, 100]
+    static let defaultNotificationThresholds = [25, 50, 75, 90]
 
     private enum Keys {
         static let credentialSource = "credential_source"
@@ -185,8 +186,12 @@ final class AppSettings: ObservableObject {
         menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: Keys.menuBarStyle) ?? "") ?? .iconAndPercent
         colorizeMenuBar = defaults.object(forKey: Keys.colorizeMenuBar) as? Bool ?? true
         usageNotificationsEnabled = defaults.object(forKey: Keys.usageNotificationsEnabled) as? Bool ?? true
-        let thresholds = (defaults.array(forKey: Keys.notificationThresholds) as? [Int])?.filter { Self.thresholdOptions.contains($0) }
-        notificationThresholds = (thresholds?.isEmpty == false ? thresholds! : [25, 50, 75, 90]).sorted()
+        // A saved empty selection (every threshold deselected) stays empty; defaults only when unset.
+        notificationThresholds = NotificationRules.thresholds(
+            fromStored: defaults.array(forKey: Keys.notificationThresholds) as? [Int],
+            options: Self.thresholdOptions,
+            fallback: Self.defaultNotificationThresholds
+        )
         resetNotificationsEnabled = defaults.object(forKey: Keys.resetNotificationsEnabled) as? Bool ?? true
         statusNotificationsEnabled = defaults.object(forKey: Keys.statusNotificationsEnabled) as? Bool ?? true
         if let ids = defaults.array(forKey: Keys.trackedStatusServiceIDs) as? [String] {

@@ -121,19 +121,27 @@ final class ChromiumKeyStore: @unchecked Sendable {
     static let shared = ChromiumKeyStore { try ChromiumSafeStorage.password(for: $0) }
 
     private let provider: PasswordProvider
-    private let lock = NSLock()
+    /// Held while the Keychain is read, so concurrent readers share one Keychain prompt.
+    private let fetchLock = NSLock()
+    /// Guards `keys` and `generation`; never held while the Keychain is read, so forgetting keys
+    /// never waits for a pending Keychain prompt.
+    private let stateLock = NSLock()
     private var keys: [BrowserKind: Data] = [:]
+    /// Bumped whenever keys are forgotten: a read that was pending meanwhile isn't cached.
+    private var generation = 0
 
     init(provider: @escaping PasswordProvider) {
         self.provider = provider
     }
 
-    /// The AES key for `browser`; fetches the Safe Storage password on first use. The lock is held
-    /// while fetching so concurrent readers share one Keychain prompt.
+    /// The AES key for `browser`; fetches the Safe Storage password on first use.
     func key(for browser: ChromiumBrowser) throws -> Data {
-        lock.lock()
-        defer { lock.unlock() }
-        if let key = keys[browser.kind] { return key }
+        if let key = stateLock.withLock({ keys[browser.kind] }) { return key }
+        fetchLock.lock()
+        defer { fetchLock.unlock() }
+        // Another reader may have fetched it while this one waited.
+        let (cached, startGeneration) = stateLock.withLock { (keys[browser.kind], generation) }
+        if let cached { return cached }
         let password: Data
         do {
             password = try provider(browser)
@@ -145,14 +153,35 @@ final class ChromiumKeyStore: @unchecked Sendable {
         guard let key = ChromiumCookieCrypto.deriveKey(password: password) else {
             throw UsageError.keychain(ChromiumSafeStorage.accessHint(browser))
         }
-        keys[browser.kind] = key
+        stateLock.withLock {
+            if generation == startGeneration {
+                keys[browser.kind] = key
+            }
+        }
         return key
     }
 
     /// Forgets the cached key (e.g. after it failed to decrypt anything).
     func invalidate(_ kind: BrowserKind) {
-        lock.lock()
-        keys[kind] = nil
-        lock.unlock()
+        stateLock.withLock {
+            keys[kind] = nil
+            generation &+= 1
+        }
+    }
+
+    /// Forgets every cached key (e.g. on sign-out). Never blocks on a pending Keychain read.
+    func invalidateAll() {
+        stateLock.withLock {
+            keys.removeAll()
+            generation &+= 1
+        }
+    }
+}
+
+extension BrowserCookieImporter {
+    /// Drops the browser Safe Storage keys cached in memory (sign-out): the next import of
+    /// Chromium cookies reads the Keychain again. Cheap; never waits for a Keychain prompt.
+    public static func forgetCachedKeys() {
+        ChromiumKeyStore.shared.invalidateAll()
     }
 }

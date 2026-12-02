@@ -15,6 +15,8 @@ final class NotificationManager: NSObject {
 
     private static let windowMemoryKey = "notification_window_memory_v1"
     private static let incidentMemoryKey = "notification_incident_ids_v1"
+    /// Credential identity (see `UsageStore`) whose usage the "gemini.*" window memory describes.
+    private static let geminiOwnerKey = "notification_gemini_owner_v1"
 
     private let defaults: UserDefaults = .standard
     private var authorizationRequested = false
@@ -79,8 +81,9 @@ final class NotificationManager: NSObject {
                 )
             case let .limitReset(window, percent):
                 guard settings.resetNotificationsEnabled else { continue }
+                // Own identifier: a threshold banner of the same pass must not replace it.
                 post(
-                    id: "usage.\(window.id)",
+                    id: "usage.reset.\(window.id)",
                     title: "\(sourceName) · \(NotificationRules.limitTitle(window)) reset",
                     body: "Usage is back to \(percent)%.",
                     url: link(for: window),
@@ -132,15 +135,46 @@ final class NotificationManager: NSObject {
                 Self.openNotificationSettings()
                 return
             }
-            let thresholds = self.settings.notificationThresholds.sorted().map { "\($0)%" }
-            let body = thresholds.isEmpty
-                ? "Notifications are working."
-                : "Notifications are working. You'll be alerted at \(ListFormatter.localizedString(byJoining: thresholds))."
+            let body = NotificationRules.testNotificationBody(
+                usageAlertsEnabled: self.settings.usageNotificationsEnabled,
+                thresholds: self.settings.notificationThresholds
+            )
             self.post(id: "test", title: "Gemini Usage", body: body, url: nil, thread: "test")
         }
     }
 
     // MARK: - Memory
+
+    /// Ties the Gemini app windows' memory to `owner`, the credential identity (source, account
+    /// index, browser profile) that produced the usage about to be evaluated. Memory of another
+    /// owner is dropped silently (no events) instead of being compared with these numbers.
+    /// Call before `evaluate` with the Gemini app windows.
+    func bindGeminiWindows(to owner: String) {
+        let storedOwner = defaults.string(forKey: Self.geminiOwnerKey)
+        guard storedOwner != owner else { return }
+        let memory = loadWindowMemory()
+        let bound = NotificationRules.bindMemory(
+            memory,
+            windowPrefix: NotificationRules.geminiWindowPrefix,
+            storedOwner: storedOwner,
+            owner: owner
+        )
+        if bound != memory {
+            saveWindowMemory(bound)
+        }
+        defaults.set(owner, forKey: Self.geminiOwnerKey)
+    }
+
+    /// Forgets the Gemini app windows' memory and its owner, silently: the credentials were
+    /// replaced or removed, and the next session may be another account under the same settings.
+    func forgetGeminiWindows() {
+        let memory = loadWindowMemory()
+        let kept = NotificationRules.forgetMemory(memory, windowPrefix: NotificationRules.geminiWindowPrefix)
+        if kept != memory {
+            saveWindowMemory(kept)
+        }
+        defaults.removeObject(forKey: Self.geminiOwnerKey)
+    }
 
     private func loadWindowMemory() -> [String: NotificationRules.WindowMemory] {
         guard let data = defaults.data(forKey: Self.windowMemoryKey),
@@ -243,144 +277,5 @@ extension NotificationManager: UNUserNotificationCenterDelegate {
             }
         }
         completionHandler()
-    }
-}
-
-// MARK: - Rules
-
-/// The notification decisions, free of UserDefaults and UNUserNotificationCenter so they can be
-/// exercised on their own. `NotificationManager` persists the memory and delivers the events.
-enum NotificationRules {
-    /// Per usage window: what was already announced in its current cycle.
-    struct WindowMemory: Codable, Equatable {
-        /// Highest threshold notified since the window last reset (0 = none).
-        var notifiedThreshold: Int
-        /// Highest whole percent seen since the window last reset.
-        var peakPercent: Int
-        /// The window's reset time when last seen (detects resets never observed at low usage).
-        var resetsAt: Date?
-    }
-
-    enum UsageEvent: Equatable {
-        /// Usage reached `threshold`, the highest enabled threshold <= `percent`.
-        case thresholdCrossed(window: UsageWindow, threshold: Int, percent: Int)
-        /// A window that had reached `resetAnnouncementPeak` reset; `percent` is the new usage.
-        case limitReset(window: UsageWindow, percent: Int)
-    }
-
-    struct StatusChanges: Equatable {
-        /// Active incidents not announced before.
-        var opened: [StatusIncident]
-        /// Incidents of tracked services that are no longer active.
-        var resolved: [StatusIncident]
-        /// Updated memory: ids of active incidents already announced.
-        var announced: Set<String>
-    }
-
-    /// A reset is announced only if the window had reached this percentage.
-    static let resetAnnouncementPeak = 90
-    /// Reset level when no threshold is enabled (the lowest of `AppSettings.thresholdOptions`).
-    static let fallbackResetLevel = 25
-    /// "Resolved" is only trusted against a reasonably fresh previous snapshot.
-    static let maxStatusBaselineAge: TimeInterval = 6 * 60 * 60
-
-    /// - Parameters:
-    ///   - memory: all windows' memory (other sources' entries are passed through untouched).
-    ///   - thresholds: enabled percent thresholds (any order). Usage below the lowest one counts
-    ///     as a reset; with none enabled, below `fallbackResetLevel`.
-    static func evaluateUsage(
-        windows: [UsageWindow],
-        memory: [String: WindowMemory],
-        thresholds: [Int],
-        now: Date
-    ) -> (memory: [String: WindowMemory], events: [UsageEvent]) {
-        let enabled = Array(Set(thresholds.filter { (1...100).contains($0) })).sorted()
-        let resetLevel = enabled.first ?? fallbackResetLevel
-        var memory = memory
-        var events: [UsageEvent] = []
-
-        for window in windows {
-            guard let percent = window.usedPercent else { continue }
-            let previous = memory[window.id]
-
-            if percent < resetLevel {
-                // Dropped below the lowest threshold: the window reset.
-                if let previous {
-                    if previous.peakPercent >= resetAnnouncementPeak {
-                        events.append(.limitReset(window: window, percent: percent))
-                    }
-                    memory[window.id] = nil
-                }
-                continue
-            }
-
-            var entry = previous ?? WindowMemory(notifiedThreshold: 0, peakPercent: 0, resetsAt: nil)
-            if previous != nil, windowRolledOver(from: entry.resetsAt, to: window.resetsAt, now: now) {
-                // The window reset while usage was never seen below the lowest threshold
-                // (e.g. the Mac slept through the reset).
-                if entry.peakPercent >= resetAnnouncementPeak {
-                    events.append(.limitReset(window: window, percent: percent))
-                }
-                entry = WindowMemory(notifiedThreshold: 0, peakPercent: 0, resetsAt: nil)
-            }
-            entry.peakPercent = max(entry.peakPercent, percent)
-            entry.resetsAt = window.resetsAt
-
-            if let crossed = enabled.last(where: { $0 <= percent }), crossed > entry.notifiedThreshold {
-                entry.notifiedThreshold = crossed
-                events.append(.thresholdCrossed(window: window, threshold: crossed, percent: percent))
-            }
-            memory[window.id] = entry
-        }
-        return (memory, events)
-    }
-
-    /// True when the previously seen reset time has passed and the window now reports a later
-    /// one (or none: "not started"). Tolerates small jitter in the reported time.
-    static func windowRolledOver(from previous: Date?, to current: Date?, now: Date) -> Bool {
-        guard let previous, now >= previous else { return false }
-        guard let current else { return true }
-        return current.timeIntervalSince(previous) > 60
-    }
-
-    /// - Parameter announced: ids announced earlier (persisted), so restarts never repeat a banner.
-    static func evaluateStatus(previous: StatusSnapshot?, current: StatusSnapshot, announced: Set<String>) -> StatusChanges {
-        var announced = announced
-        let currentIDs = Set(current.incidents.map(\.id))
-        let previousIncidents = previous?.incidents ?? []
-        let previousIDs = Set(previousIncidents.map(\.id))
-
-        var opened: [StatusIncident] = []
-        for incident in current.incidents where !previousIDs.contains(incident.id) && !announced.contains(incident.id) {
-            opened.append(incident)
-            announced.insert(incident.id)
-        }
-        // Incidents already in the previous snapshot (e.g. restored from the cache) count as announced.
-        announced.formUnion(previousIDs.intersection(currentIDs))
-
-        var resolved: [StatusIncident] = []
-        let baselineIsFresh = previous.map {
-            current.fetchedAt.timeIntervalSince($0.fetchedAt) < maxStatusBaselineAge
-        } ?? false
-        let checkedServices = Set(current.checkedServiceIDs)
-        for incident in previousIncidents where !currentIDs.contains(incident.id) {
-            // Gone because the user stopped tracking its services: not a resolution.
-            guard baselineIsFresh, !checkedServices.isDisjoint(with: incident.serviceIDs) else { continue }
-            resolved.append(incident)
-        }
-
-        announced.formIntersection(currentIDs)
-        return StatusChanges(opened: opened, resolved: resolved, announced: announced)
-    }
-
-    /// "5-hour limit" stays as is; Antigravity's "5-hour" / "Weekly" become "5-hour limit" / "Weekly limit".
-    static func limitTitle(_ window: UsageWindow) -> String {
-        let title = window.title.trimmingCharacters(in: .whitespaces)
-        if title.isEmpty { return "Usage limit" }
-        return title.lowercased().contains("limit") ? title : "\(title) limit"
-    }
-
-    static func serviceList(_ incident: StatusIncident) -> String {
-        incident.serviceNames.isEmpty ? "Google services" : incident.serviceNames.joined(separator: ", ")
     }
 }
