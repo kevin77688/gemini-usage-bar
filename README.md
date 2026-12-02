@@ -63,17 +63,19 @@ Refresh Now, Open Gemini Usage Page, Quit. `make preview` renders the popover in
   under / on / over pace tooltip.
 - **Notifications** when a window crosses 25 / 50 / 75 / 90 / 100 % (pick any), when a window you
   had nearly used up resets, and when a tracked service has an incident (and when it is resolved).
-  What was already announced is remembered per Google account and credential, so switching
-  accounts doesn't trigger false "limit reset" alerts.
+  What was already announced is remembered per Google account and credential (the last 8), so
+  switching accounts doesn't trigger false "limit reset" alerts, and coming back to an account
+  doesn't repeat its alerts. A new sign-in, a pasted or removed cookie, or Sign Out starts that
+  memory over.
 - **Menu bar options** — show the 5-hour, weekly, highest or Antigravity number; icon + %, % only or
   icon only; colour-coded or monochrome.
 - **Global shortcut** ⌥⌘G toggles the popover (Carbon hot key — no Accessibility permission).
 - **Open at Login**, light / dark / system appearance, configurable refresh interval (1–30 min).
 - **Multiple Google accounts** — pick the signed-in account index (`/u/0/`, `/u/1/`, …); the
   sign-in window can add the extra accounts.
-- Keeps showing the last good numbers (with the error underneath) when a refresh fails. The menu
-  bar ignores a usage window once its reset time has passed instead of showing the pre-reset
-  number, and the app refreshes shortly after each reset.
+- Keeps showing the last good numbers (with the error underneath) when a refresh fails. From a
+  window's reset time on, its pre-reset number no longer counts: the menu bar drops it, the
+  popover greys its bar and says "Resetting…", and the app refreshes 30 seconds later.
 
 ## Connecting your Google account
 
@@ -83,9 +85,13 @@ in Settings → Account:
 
 1. **Sign in with Google (recommended).** Opens a small sign-in window (WebKit) at
    gemini.google.com. The session lives in the app's own WebKit data store, separate from your
-   browsers. The window closes by itself once Gemini is open as the account index chosen in
-   Settings (see below). The app keeps the session fresh by loading the usage page in a hidden web
-   view when Google rotates its short-lived cookies.
+   browsers. The window closes by itself once Gemini is open, signed in, as the account index
+   chosen in Settings (see below); a page that shows its signed-out state doesn't count.
+   **Sign In Again…** (Settings → Account) on an existing session closes only after you have gone
+   through Google's sign-in page; while the account is still signed in, the window says so and
+   offers **Use This Account** to keep it. Closing the window cancels; with this source in use, the
+   app then checks the session again right away. When Google rejects the session's short-lived
+   cookies, the app loads the usage page once in a hidden web view so Google can rotate them.
 2. **Use browser cookies.** Re-imports the Google cookies from a browser profile on every refresh
    (they are never stored). Supported: Chrome, Arc, Brave, Edge, Chromium, Vivaldi, Opera, Firefox
    and Safari.
@@ -118,17 +124,19 @@ there. Google numbers the accounts in the order they were signed in.
 Install Google Antigravity and its `agy` CLI, and sign in to it once. GeminiUsageBar then runs
 
 ```sh
-AGY_CLI_DISABLE_AUTO_UPDATE=true agy -p /usage --output-format json
+AGY_CLI_DISABLE_AUTO_UPDATE=true agy -p /usage --output-format json --print-timeout 40s
 ```
 
 at most every two minutes (a quota check — no prompt is sent, nothing is consumed). It looks for
 `agy` in a custom path from Settings, `$ANTIGRAVITY_CLI_PATH`, `~/.gemini/bin/agy`,
-`~/.local/bin/agy`, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, and the helpers bundled with the
-Gemini / Antigravity apps. The Antigravity section only appears when `agy` is found; turn it off in
-Settings → Sources.
+`~/.local/bin/agy`, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, the helpers bundled with the
+Gemini / Antigravity apps, and finally your `$PATH`. The Antigravity section only appears when
+`agy` is found (or a custom path is set); turn it off in Settings → Sources.
 
 On an Apple silicon Mac, `agy` must be the Apple silicon (or universal) build: an Intel-only `agy`
 is skipped and the search moves on to the next location, so the app never runs it under Rosetta.
+If the only `agy` found is Intel-only, the Antigravity section (and the Antigravity line in
+Settings → Sources) says so instead of disappearing.
 `agy` runs as its own responsible process (in macOS privacy terms), so it doesn't inherit
 GeminiUsageBar's privacy permissions, such as Full Disk Access.
 
@@ -142,8 +150,9 @@ GeminiUsageBar's privacy permissions, such as Full Disk Access.
 
 ✓ = tracked by default. Only the feeds you need are fetched: every 10 minutes, every 3 minutes
 while an incident is active. If one feed can't be loaded, the status section names the tracked
-services it couldn't check and keeps that feed's known incidents until it loads again, rather than
-reporting all clear.
+services it couldn't check and keeps that feed's known incidents (from a check in the last 6 hours)
+until it loads again, rather than reporting all clear. It never repeats the banner of an incident
+it already announced when the feed loads again.
 
 ## Install
 
@@ -201,6 +210,10 @@ browser's Safe Storage or the pasted cookie, choose **Always Allow** (details in
 | `make icon` | regenerate `Resources/AppIcon.icns` |
 | `make clean` | remove `.build` and `dist` |
 
+The checks' agy tests run small fake `agy` scripts. On a busy machine one may print "(fake agy
+ended before it was set up; starting it again)", and that test may then take up to about two
+minutes; the line alone is not a failure.
+
 `scripts/build-app.sh` signs every bundle, ad hoc or not, with the **hardened runtime** (no
 entitlements needed) and fails if the signature lacks it. Without it, any program running as you
 could inject code into GeminiUsageBar and use its Keychain and Full Disk Access permissions. The
@@ -257,12 +270,16 @@ $APP --list-browsers
 - `--render-icons` renders every menu bar icon variant (usage level × status dot × colour mode).
 - `--diagnose` runs the real fetchers with your saved settings and prints a **redacted** summary:
   plan, percentages, reset times (ISO 8601), credits, which request path worked, and errors.
-  Cookie values are never printed — only cookie names. The in-app Google sign-in lives in the
-  app's WebKit store, so for that source use the running app instead.
+  Cookie values are never printed — only cookie names — and the account e-mail is masked
+  (`k•••@example.com`). The in-app Google sign-in lives in the app's WebKit store, so for that
+  source use the running app instead.
 - `--list-browsers` lists browser profiles with a cookie store; it never touches the Keychain.
 
-Exit status: 0 on success, 1 when a check failed, 2 for invalid arguments. An unknown or
-mistyped `--option` also exits with 2 instead of launching the app.
+Exit status: 0 on success, 1 when a check failed, 2 for invalid arguments. These exit with 2
+instead of launching the app: an unknown or mistyped `--option`, two actions in one call, an
+option given twice, a value on a flag that takes none (`--dark=yes`, `--version=1`), and a
+modifier without its action or with another one (`--state data` alone,
+`--render-icons x.png --state data`, `--diagnose --dark`). `--help` wins over everything else.
 
 ## Privacy & security
 
@@ -275,7 +292,7 @@ What is stored, and where:
 | In-app Google sign-in | the app's own WebKit data store (`~/Library/WebKit`, `~/Library/HTTPStorages`, keyed by the bundle id) |
 | Browser cookies | not stored — read into memory on each refresh; the cookie database is copied to a private (0700) temporary folder for reading and deleted immediately |
 | Last good data (no secrets): usage numbers, plan, **your Google account e-mail**, Antigravity quotas, service status, and which source, account index and browser profile the Gemini numbers came from | `~/Library/Application Support/GeminiUsageBar/snapshot.json` (readable only by you) |
-| Notification bookkeeping | settings (which alerts already fired, per Google account and credential) |
+| Notification bookkeeping (no secrets) | settings (which alerts already fired, per Google account and credential, for the last 8) |
 
 What is sent, and where:
 
@@ -294,8 +311,10 @@ error messages.
 
 **Sign Out** (Settings → Account) deletes the pasted cookie and removes *all* website data from the
 app's private WebKit store, not just Google's: an identity provider's session from a work sign-in
-goes too. It also forgets the chosen browser profile and the browser Safe Storage keys held in
-memory. Your browsers' own cookies and sessions are left alone.
+goes too. It also forgets the chosen browser profile, the browser Safe Storage keys held in
+memory and which Gemini usage alerts were already sent. The session stops being used at once;
+a sign-in window you open meanwhile appears once the store is wiped. Your browsers' own cookies
+and sessions are left alone.
 
 The app is signed with the hardened runtime, so other programs can't inject code into it to borrow
 its Keychain or Full Disk Access permissions. `agy` runs as its own responsible process, so it
@@ -323,10 +342,12 @@ Fallback chain, so one change on Google's side doesn't take the app down:
    GraphQL result.
 
 Auth failures (permission errors, a redirect to accounts.google.com, 401/403) stop the chain and
-show "Sign in again"; with the in-app sign-in the app first refreshes the session once in a hidden
-web view. Antigravity comes from `agy -p /usage --output-format json`; status from Google's
-`incidents.json` feeds. The full spec — verified against live responses — is in
-[docs/DESIGN.md](docs/DESIGN.md).
+show an error whose button depends on the credential source: "Sign in again" (Sign in with
+Google), "Paste New Cookie…" (pasted cookie) or "Retry" (browser cookies: sign in there first).
+With the in-app sign-in the app first refreshes the session once in a hidden web view (after a
+failed attempt, not again for 15 minutes). Antigravity comes from
+`agy -p /usage --output-format json`; status from Google's `incidents.json` feeds. The full spec —
+verified against live responses — is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Disclaimer
 

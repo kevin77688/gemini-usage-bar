@@ -117,11 +117,14 @@ feed — link only.
 ```
 GeminiUsageCore (library, Foundation/Security/SQLite3/CommonCrypto only)
   Models/      UsageModels, StatusModels                      ← shared contract
-  Gemini/      GeminiWebClient (fetch chain), GeminiUsageParser
+  Gemini/      GeminiWebClient (fetch chain), GeminiUsageParser, GeminiSignInFlow (sign-in window rules)
   Cookies/     BrowserCookies (Chromium/Firefox/Safari importers, CookieHeaderBuilder)
   Antigravity/ AntigravityClient + AntigravityParser
   Status/      GoogleStatusClient + GoogleStatusParser
-  Support/     Formatting (reset text, pace, levels), KeychainStore
+  Support/     Formatting (reset text, pace, levels), KeychainStore, PrivateFile,
+               NotificationRules + NotificationOwnerMemory (notification decisions, §4.4),
+               StoreRules + StoreWiring (UsageStore's decisions and async wiring, §4.2),
+               CommandLineRules (CLI grammar, §4.5)
 
 GeminiUsageBar (app)
   App/   main, AppDelegate, StatusItemController, MenuBarIconRenderer, SystemIntegration
@@ -131,7 +134,9 @@ GeminiUsageBar (app)
   Views/ PopoverView + sections, UsageBarView, StatusSectionView, SettingsView, AccountSetupView, CookieEntryView
 
 GeminiUsageChecks (executable) — fixture-based checks: `swift run GeminiUsageChecks`
-                                 (`make check` runs `swift build` first, so the app target must compile too)
+                                 (`make check` runs `swift build` first, so the app target must compile too);
+                                 StoreChecks drives StoreRules, StoreWiring, NotificationOwnerMemory and
+                                 CommandLineRules with fakes and a fake clock
 ```
 
 Data flow: `UsageStore` resolves credentials (web login / browser / manual) → `GeminiWebClient`;
@@ -170,8 +175,17 @@ runs `AntigravityClient`; polls `GoogleStatusClient`; publishes state → `Statu
   (SHA-256 of host_key) of the plaintext. Unencrypted `value` column used when non-empty.
 - Copy `Cookies` (+ `-wal`, `-shm`) to a private temp dir before opening with SQLite (the browser
   holds a lock); delete the copy afterwards. Chromium `expires_utc` = microseconds since 1601-01-01.
+- Chromium partitioned (CHIPS) cookies (non-empty `top_frame_site_key`) are kept only when
+  partitioned under their own site with no cross-site ancestor: the key is `https://<site>` with the
+  cookie's domain equal to or under `<site>` (a google.com cookie keyed `https://google.com`), and
+  `has_cross_site_ancestor` is 0 (a database without that column counts as 0). Chrome sends those
+  with a top-level request like unpartitioned cookies; every other partitioned row is dropped.
+- `CookieHeaderBuilder.header(for:from:)`: RFC 6265 domain/path match, secure-only over https, not
+  expired. Among cookies of the same name an unpartitioned one always beats a partitioned one, so
+  partitioned cookies can only add names; otherwise the longest domain, then the longest path wins.
 - Firefox: `~/Library/Application Support/Firefox/Profiles/*/cookies.sqlite`, table `moz_cookies`
   (`host, name, value, path, expiry (s), isSecure, isHttpOnly`); profile names from `profiles.ini`.
+  Every partitioned (`partitionKey=`) and private-window cookie is dropped.
 - Safari: `~/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies`
   (fallback `~/Library/Cookies/Cookies.binarycookies`). Binary format: magic `cook`, page count
   (BE), page sizes (BE), pages: `0x00000100`, cookie count (LE), offsets (LE), cookies:
@@ -190,7 +204,11 @@ runs `AntigravityClient`; polls `GoogleStatusClient`; publishes state → `Statu
   stdin `/dev/null`, cwd `~/Library/Application Support/GeminiUsageBar/agy-workdir` (create),
   env = current env + `AGY_CLI_DISABLE_AUTO_UPDATE=true`, terminate on timeout. agy runs as its own
   responsible process, so it does not inherit the app's privacy (TCC) permissions, e.g. the Full
-  Disk Access granted for Safari cookies.
+  Disk Access granted for Safari cookies. Each stream keeps exactly its first 8 MiB; output beyond
+  that is still read (so agy never blocks on a full pipe) and dropped.
+- When only Intel-only builds were found, `resolveBinary` says so ("agy at <path> is an Intel-only
+  build, which would need Rosetta. …") instead of "not found"; the app shows that message even for
+  an auto-detected agy (§5.2).
 - Window ids `antigravity.<bucket id>`; titles "5-hour" / "Weekly"; kind from `window` ("5h" →
   fiveHour, "weekly" → weekly) or bucket id suffix.
 
@@ -204,7 +222,7 @@ runs `AntigravityClient`; polls `GoogleStatusClient`; publishes state → `Statu
 ### 3.5 Formatting & pace (`core-logic`)
 - `resetDescription(.countdown)`: "Resets in 2h 13m" / "Resets in 4d 3h" / "Resets in 12m";
   `.absolute`: same day → "Resets at 6:02 PM"; else "Resets Dec 8 at 11:02 AM" (locale-aware
-  via DateFormatter templates `jmm`, `MMMd`).
+  via DateFormatter templates `jmm`, `MMMd`); a reset time that has passed → "Resetting…".
 - `updatedDescription`: <60 s "Updated just now", <60 min "Updated N min ago", else "Updated N hr ago".
 - Pace per contract comments.
 
@@ -246,62 +264,148 @@ runs `AntigravityClient`; polls `GoogleStatusClient`; publishes state → `Statu
 - Credentials: `.webLogin` → `webSession.cookieHeader(for: usage URL)`, UA = Safari UA;
   `.browser` → importer on a detached task, `CookieHeaderBuilder.header(for:)`, UA per browser;
   `.manual` → Keychain; `.none` → `geminiError = .notConfigured`.
-- `webLogin` auth failure → one `webSession.refreshSession` attempt, then retry once.
+- The async wiring lives in `GeminiUsageCore/Support/StoreWiring.swift`, so the checks drive it
+  with fakes. `RefreshGate`, one per source: a pass takes a ticket (credentials epoch, configured
+  inputs) when it starts, and every await of a pass goes through `RefreshGate.step`, after which
+  the pass goes on only while its ticket is current: no new or removed credentials since (Gemini
+  only: a pasted or cleared cookie, a sign-in or Sign Out), the same inputs, not cancelled.
+  Otherwise it ends without showing anything, and the drop is recorded. `GeminiRefreshPass`:
+  resolve credentials, fetch, at most one web-session recovery, show, then the e-mail lookup.
+- `webLogin` auth failure → one `webSession.refreshSession` attempt, then retry once with the
+  renewed cookies; after a failed recovery, none for 15 min.
 - Timers: usage every `refreshIntervalMinutes` (restart on change); Antigravity at most every
-  2 min; status per §1.3. Refresh on wake (`NSWorkspace.didWakeNotification`) and when the
-  popover opens if data is older than 60 s. Never overlap refreshes of the same source.
+  2 min; status per §1.3. Refresh 5 s after wake (`NSWorkspace.didWakeNotification`) and when the
+  popover opens (each source whose last pass started at least 30 s ago; Antigravity 2 min). Never
+  overlap refreshes of the same source.
+- Settings changes, debounced (Gemini account, source, profile or switch: 300 ms; agy path or
+  switch: 700 ms; tracked status services: 500 ms), start a pass when the inputs differ from the
+  latest pass's or that pass's result was dropped, so changing a setting and back (A → B → A)
+  while a refresh runs still refreshes. Another account's Gemini numbers go at once.
 - Cache the last good `GeminiAppUsage`/`AntigravityUsage`/`StatusSnapshot` as JSON in
   `~/Library/Application Support/GeminiUsageBar/snapshot.json` (mode 0600 in a 0700 folder) and
   restore it at start. No secrets, but it does hold the plan and the account e-mail, plus the
-  identity (source, account index, browser profile) that produced the Gemini numbers.
+  identity (source, account index, browser profile) that produced the Gemini numbers. Cached
+  Gemini numbers are restored only while that source is on and their identity matches the current
+  settings; Antigravity's only while agy is found; status only while services are tracked.
   Keep showing the last good data when a refresh fails (with the error line).
+- Account e-mail (display only; the GraphQL answer has none, the `/u/<n>/usage` page has, §1.1;
+  `StoreRules.planEmail` / `emailLookupFinished`): a result fetched from the HTML page confirms its
+  own e-mail; otherwise the page is looked up, when due, after the numbers are shown. The session
+  can't be compared across launches, so the first result of each launch looks it up: until that
+  lookup answers, the restored e-mail stays visible, but it is never saved with the fresh numbers
+  and is dropped if the lookup finds none. Another session under the same settings
+  (`CookieHeaderBuilder.sessionFingerprint`, kept in memory only) drops the e-mail and looks it up.
+  A confirmed e-mail is re-checked every 6 h and kept if a re-check fails. A lookup that fails or
+  finds none is retried after 30 min. Only finding the e-mail sets the snapshot's
+  `geminiEmailCheckedAt`.
 - Status: when a feed fails (partial snapshot, §3.4), the status section names the tracked
-  services that couldn't be checked, and the incidents of the unchecked feed are kept until it
-  loads again instead of disappearing.
-- Notifications are evaluated after each successful refresh.
-- `menuBarFraction`: per `settings.menuBarMetric`; `.highest` = max of Gemini 5-hour/weekly,
-  falling back to Antigravity windows when the Gemini app source is off. Windows whose `resetsAt`
-  has passed are ignored (their numbers are pre-reset), and a refresh is scheduled shortly after
-  the earliest known reset.
+  services that couldn't be checked. The failed feed's incidents from the previous check are kept
+  until it loads again, but only when that check is under 6 h old (`maxStatusBaselineAge`,
+  `NotificationRules.mergePartialStatus`). After a longer gap, such as a stale snapshot restored at
+  launch, the failed feed's services are only reported as unchecked and its old incidents aren't
+  shown.
+- Notifications are evaluated after each successful refresh (the Gemini app's through
+  `NotificationManager.evaluateGemini`, §4.4).
+- `menuBarFraction` (`StoreRules.menuBarFraction`): per `settings.menuBarMetric`; `.highest` = max
+  of Gemini 5-hour/weekly, falling back to Antigravity windows when the Gemini app source is off.
+- Resets, one rule (`UsageWindow.hasReset`): from a window's reset time on, its old usage no
+  longer counts anywhere. The menu bar drops it, the tooltip says "5-hour reset", and the popover
+  rows grey the bar and say "Resetting…" for 2 min, then "Reset — waiting for new data"
+  (Antigravity's compact rows: "Resetting…" / "Reset — waiting"). `ResetRefreshTimer` re-renders at
+  the earliest reset time ahead among the windows on screen and refreshes 30 s later.
 
 ### 4.3 Web login (`app-data`)
 - One persistent `WKWebsiteDataStore.default()`; `customUserAgent` = Safari UA (version from
   `/Applications/Safari.app/Contents/Info.plist`).
 - Login window (~480×720, titled "Sign in to Google"), loads `gemini.google.com/u/<n>/usage` for
-  the account index `<n>` from Settings. Success = navigation finished on host `gemini.google.com`
-  on that account index, and the store has `SID` or `__Secure-1PSID` for `.google.com` → close +
-  `onFinish(true)`. If Google opens another account instead (account `<n>` isn't in the app's
-  store yet), the window loads Google's "add account" page once, so accounts 1–4 can be added
-  from the sign-in window.
+  the account index `<n>` from Settings. Success (`GeminiSignInFlow`) = a navigation finished on an
+  https `gemini.google.com` page of account `<n>`, the store has an unexpired `SID` or
+  `__Secure-1PSID` for `google.com`, and the page doesn't show its signed-out state (a probe script
+  reads only whether `WIZ_global_data` carries an e-mail address; only an explicit "signed out"
+  blocks success). When the store already held a session as the window opened ("Sign In
+  Again…"), a main-frame navigation must also have gone through `accounts.google.com`. Until then
+  a signed-in page of account `<n>` keeps the window open with the hint "Account n is already
+  signed in. Use it, or sign out of Google on this page and sign in with the account you want."
+  next to a **Use This Account** button, shown only while that page is on screen.
+- If Google opens another account instead (account `<n>` isn't in the app's store yet), the window
+  loads Google's "add account" page (`accounts.google.com/AddSession`, continuing to account `<n>`)
+  once, so accounts 1–4 can be added from the sign-in window; a second mismatch only says that
+  Google has no account `<n>`.
+- The window reports a `GeminiSignInFlow.Outcome`: `.signedIn` on success; `.keptSession` from
+  "Use This Account", only if the store still holds a Google session (else `.cancelled`);
+  `.cancelled` when it is closed, replaced by another account's window or closed by Sign Out. The
+  app then (`GeminiSignInFlow.followUp`): `.signedIn` → adopt the session (source `.webLogin`; the
+  numbers on screen and the in-app sign-in's notification memory are dropped; refresh).
+  `.keptSession` with the in-app sign-in already the source → only refresh, without adopting the
+  session again; with another source → adopt. `.cancelled` with the in-app sign-in as the source →
+  refresh at once (a plain refresh, no credential reset); otherwise nothing. "Sign in with Google"
+  while the store already has a session and another source is selected adopts it without opening
+  a window.
+- Navigation policy: only https and `about:` pages may replace the main frame (no `data:`,
+  `javascript:`, `file:`, plain-http or app-scheme page where the password is typed); subframe
+  navigations aren't limited. `target=_blank` / `window.open` (only user-initiated ones:
+  `javaScriptCanOpenWindowsAutomatically` is off) load in the same view: from the main frame any
+  https page; from a subframe only when the frame is Google's own (https `google.com` /
+  `*.google.com` origin) and the target an https `google.com` / `*.google.com` page, such as the
+  account menu's "Add another account". Everything else is refused
+  (`GeminiSignInFlow.loadsNewWindowRequest(to:from:)`).
 - `cookieHeader(for:)` uses `httpCookieStore.allCookies()` → `CookieHeaderBuilder`.
 - `refreshSession`: hidden WKWebView loads the usage page (20 s timeout) so Google rotates
-  `__Secure-1PSIDTS`; never rotate cookies imported from a browser.
+  `__Secure-1PSIDTS`; it fails when the page ends on accounts.google.com. Never rotate cookies
+  imported from a browser.
 - Sign Out (`UsageStore.signOut`): remove **all** website data from the app's WebKit store (not
   only Google's, so e.g. an SSO identity provider's session from the sign-in window goes too),
   delete the pasted cookie, set the credential source to none, forget the chosen browser profile
-  and drop the Safe Storage keys cached in memory.
+  and drop the Safe Storage keys cached in memory. `WebSessionManager.signOut` drops the session
+  before the wipe starts (`hasSession` false, `isSigningOut` true) and closes an open sign-in
+  window. Until the wipe is done, no cookie header is handed out and no hidden refresh starts, and
+  a sign-in window requested meanwhile opens only afterwards (the wipe first waits for a running
+  hidden refresh, up to its 20 s timeout).
 
 ### 4.4 Notifications (`app-data`)
 - `UNUserNotificationCenter`; guard `Bundle.main.bundleIdentifier != nil`.
-- Per window id: remember the highest threshold notified (UserDefaults); notify when crossing a
-  higher enabled threshold ("Gemini app 5-hour limit at 75%" — body with reset time). When usage
-  drops back below the lowest threshold (window reset) clear the memory and, if it had reached
-  ≥ 90% and `resetNotificationsEnabled`, notify "limit reset".
-- The Gemini window ids are the same for every account, so that memory is kept per Google
-  account/credential: one account's usage is never compared with another's, and switching
-  accounts causes no false "limit reset" alerts.
-- Status: notify new active incidents for tracked services and their resolution.
+- Per window id: remember the highest threshold notified (UserDefaults
+  `notification_window_memory_v1`); notify when crossing a higher enabled threshold ("Gemini app ·
+  5-hour limit at 75%" — body with reset time). A window has reset when its usage drops below
+  `min(lowest enabled threshold, 25%)` (25% when none is enabled; `NotificationRules`), or when its
+  remembered reset time has passed and it reports a later one (it reset unseen, e.g. during
+  sleep). Then its memory is cleared and, if it had reached ≥ 90%, its "at N%" banner is removed
+  from Notification Center (delivered or pending) and, with `resetNotificationsEnabled`, a "limit
+  reset" banner is posted.
+- The Gemini window ids are the same for every account, so that memory has an owner: the
+  credential identity (source, account index, browser profile; setting values only,
+  `notification_gemini_owner_v1`). Other accounts' memory is parked, most recently used first
+  (`notification_gemini_parked_v1`), for up to 8 accounts in all; the least recently used go first.
+  Switching accounts swaps the memory silently, so one account's usage is never compared with
+  another's (no false "limit reset") and returning to an account doesn't repeat its alerts. Memory
+  without an owner (an older version's) is adopted, so upgrading repeats nothing.
+- New credentials (a sign-in, a pasted or cleared cookie) forget the memory of every account of
+  that credential source; Sign Out forgets every source's. A session change seen while the app
+  runs (the browser switched Google accounts: `CookieHeaderBuilder.sessionFingerprint`) forgets
+  every account index of that browser profile or credential. A Gemini result goes through one
+  forget, bind, evaluate step (`NotificationOwnerMemory.evaluate`).
+- Status: notify new active incidents for tracked services and their resolution. Announced
+  incident ids are persisted, so restarts never repeat a banner. An id is kept until a check that
+  loaded its feed no longer lists it (or its services are no longer tracked); an id whose feed is
+  unknown goes once a check loads every feed. So a feed that fails after a long quit or sleep
+  doesn't repeat the banner when it loads again. Incidents are carried through a partial check
+  (§4.2), and "Resolved" is trusted, only against a previous check under 6 h old.
 
 ### 4.5 CLI (`app-shell`)
 - `--render-preview <png> [--dark] [--state data|setup|error|incident]` — renders `PopoverView`
   populated by `PreviewData.makeStore` via `ImageRenderer` at 2× scale.
 - `--diagnose [gemini|antigravity|status|all]` — runs the real fetchers with the saved settings
   and prints a redacted summary (plan, percentages, reset times, fetch path, error); never cookies.
+  The account e-mail is masked (`k•••@example.com`; "(hidden)" without a name before the `@`).
 - `--list-browsers` — prints detected browser profiles (no Keychain access).
 - Also `--help`, `--version` and `--render-icons <png> [--dark]`. Exit status 0 / 1 (a check
-  failed) / 2 (invalid arguments). Any other `--option` (unknown, mistyped, or a modifier such as
-  `--state` without its action) exits 2 instead of launching the app; single-dash system
-  arguments (`-psn_…`, `-NS…`) still launch it.
+  failed) / 2 (invalid arguments). `CommandLineRules.request(for:)` decides: `--help` / `-h` win
+  over everything else; otherwise every `--option` must be ours and used where it belongs, or the
+  CLI exits 2 instead of launching the app: an unknown or mistyped option, two actions in one
+  call, an option given twice, a value on a flag that takes none (`--dark=yes`, `--version=1`), or
+  a modifier without its action or with another one (`--state data` alone,
+  `--render-icons x.png --state data`, `--version --dark`, `--diagnose --dark`). Single-dash
+  system arguments (`-psn_…`, `-NS…`) still launch it.
 
 ---
 
@@ -320,19 +424,26 @@ tooltip names the error. Windows past their reset time are left out (§4.2).
    *Sign in with Google*, *Use browser cookies* (menu of detected profiles), *Paste cookie…*.
 3. **Gemini app** section — rows for 5-hour ("Current usage · 5-hour") and Weekly: title, reset
    text right-aligned, capsule `UsageBarView` with pace tick + hover tooltip, "42% used" left and
-   "1,392 credits left" right (if `showRemainingCredits`). Footer line "Extra usage: Off" linking to
-   the usage page. Error line (orange) when `geminiError` (with "Sign in again" button for auth
-   errors).
-4. **Antigravity** section (when enabled & available) — per group: name + models tooltip, two
-   compact bars (5-hour, Weekly); "Not started" for windows without a reset time.
+   "1,392 credits left" right (if `showRemainingCredits`). From the reset time on, the bar is grey
+   and the reset text says "Resetting…" (2 min), then "Reset — waiting for new data" (§4.2).
+   Footer line "Extra usage: Off" linking to the usage page. Error line (orange) when
+   `geminiError`; for auth errors its button depends on the credential source: "Sign in again"
+   (Sign in with Google, or none), "Paste New Cookie…" (pasted cookie rejected; "Paste Cookie…"
+   when none is stored), "Retry" (browser cookies, re-read on every refresh).
+4. **Antigravity** section (when enabled and agy is found, a custom agy path is set, or an
+   auto-detected agy is unusable, i.e. Intel-only: its message plus "Or set the path of an Apple
+   silicon agy in Settings → Sources.") — per group: name + models tooltip, two compact bars
+   (5-hour, Weekly); "Not started" for windows without a reset time, "Resetting…" / "Reset —
+   waiting" after a reset.
 5. **Status** — dot + headline; expandable list of incidents (severity badge, services, summary,
    updated time, link). Names the tracked services that couldn't be checked when a feed failed.
    Links: Workspace / Cloud / AI Studio status pages.
 6. **Footer** — "Updated 1 min ago", buttons: Refresh, Open usage page, Settings (gear), Quit.
 7. **Settings** (inline, toggled by the gear; `ChoicePills` control like ClaudeUsageBar):
    Account (source picker, browser profile menu, sign in / paste / sign out, account index),
-   Sources (Gemini app, Antigravity + agy path), Menu bar (metric, style, colourize),
-   Refresh interval, Reset time style, Pace marker, Remaining credits, Notifications (thresholds
+   Sources (Gemini app, Antigravity + agy path; the Antigravity subtitle says why an agy that was
+   found can't be used), Menu bar (metric, style, colourize), Refresh interval, Reset time
+   style, Pace marker, Remaining credits, Notifications (thresholds
    25/50/75/90/100, resets, status, Test notification), Status services (checkboxes from
    `StatusService.catalog`), Keyboard shortcut ⌥⌘G, Open at login, Appearance, version + repo link.
 
@@ -349,7 +460,8 @@ Usage bar: deterministic capsule (not ProgressView), 6 pt tall, track `primary.o
   `status.cloud.google.com`. The WebKit views load Google's own pages, which also reach
   accounts.google.com and other Google hosts: in the sign-in window, and (Sign in with Google) in
   the hidden web view of `refreshSession`, which ends on accounts.google.com when the session has
-  expired. No window is shown for the hidden one.
+  expired. No window is shown for the hidden one. The sign-in window's main frame shows only
+  https (and `about:`) pages, and pop-ups load in it only as §4.3 allows.
 - Temporary cookie DB copies live in a 0700 temp dir and are deleted immediately.
 - `snapshot.json` holds no secrets, but it does hold the plan and the account e-mail (§4.2).
 - Every app bundle from `scripts/build-app.sh` is signed with the hardened runtime (§4.1); agy runs
@@ -358,7 +470,10 @@ Usage bar: deterministic capsule (not ProgressView), 6 pt tall, track `primary.o
   `*.har` and `*.curl`.
 
 ## 7. Verification
-- `swift build` and `swift run GeminiUsageChecks` must pass (`make check` runs both).
+- `swift build` and `swift run GeminiUsageChecks` must pass (`make check` runs both). The agy
+  runner's signal checks use fake `agy` scripts and cancel each once it is set up (trap set,
+  helper started); a fake that ended before that is started again, within 120 s per check, and
+  "(fake agy ended before it was set up; starting it again)" is printed.
 - `./scripts/build-app.sh` → `dist/GeminiUsageBar.app`; `codesign -dvv` on it shows
   `flags=0x10002(adhoc,runtime)`, and `codesign --verify --deep --strict` passes;
   `dist/GeminiUsageBar.app/Contents/MacOS/GeminiUsageBar --render-preview /tmp/p.png --state data`.
