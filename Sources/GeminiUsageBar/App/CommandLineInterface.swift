@@ -353,14 +353,6 @@ enum CommandLineInterface {
 private struct Diagnostics {
     let settings: AppSettings
 
-    /// Likely Keychain account names for the pasted cookie (service `KeychainStore.service`).
-    /// UsageStore owns the real name; accounts that actually exist in the service are tried first,
-    /// so this list only orders them and covers a Keychain that refuses to list attributes.
-    static let manualCookieAccounts = [
-        "manual-cookie", "manualCookie", "manual_cookie", "manual-cookie-header", "manualCookieHeader",
-        "cookie-header", "cookieHeader", "gemini-cookie", "geminiCookie", "cookie",
-    ]
-
     private enum Outcome {
         case ok, failed, skipped
     }
@@ -573,43 +565,13 @@ private struct Diagnostics {
         }
     }
 
-    /// Finds the pasted cookie in the app's Keychain service. Returns the account name (not secret)
-    /// and the header, which is only ever passed to GeminiWebClient — never printed.
+    /// Loads the pasted cookie from the Keychain item UsageStore writes. Returns the account name
+    /// (not secret) and the header, which is only ever passed to GeminiWebClient — never printed.
     private func loadManualCookie() -> (account: String, header: String)? {
-        let existing = Self.keychainAccounts(service: KeychainStore.service)
-        let known = Self.manualCookieAccounts
-        let ordered = existing.sorted { (known.firstIndex(of: $0) ?? .max) < (known.firstIndex(of: $1) ?? .max) }
-        let candidates = ordered + known.filter { !existing.contains($0) }
-
-        var fallback: (account: String, header: String)?
-        for account in candidates {
-            guard let value = KeychainStore.load(account: account), !value.isEmpty else { continue }
-            let header = CookieHeaderBuilder.normalizePastedHeader(value)
-            guard !header.isEmpty else { continue }
-            if CookieHeaderBuilder.looksLikeGoogleSession(header) {
-                return (account, header)
-            }
-            if fallback == nil {
-                fallback = (account, header)
-            }
-        }
-        return fallback
-    }
-
-    /// Account names of the generic-password items in `service` (attributes only, no secret data).
-    private static func keychainAccounts(service: String) -> [String] {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecMatchLimit as String: kSecMatchLimitAll,
-            kSecReturnAttributes as String: true,
-        ]
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let items = result as? [[String: Any]] else {
-            return []
-        }
-        return items.compactMap { $0[kSecAttrAccount as String] as? String }
+        let account = UsageStore.manualCookieAccount
+        guard let value = KeychainStore.load(account: account) else { return nil }
+        let header = CookieHeaderBuilder.normalizePastedHeader(value)
+        return header.isEmpty ? nil : (account, header)
     }
 
     private func diagnoseAntigravity() async -> Outcome {

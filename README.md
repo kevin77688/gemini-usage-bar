@@ -140,7 +140,7 @@ make install
 |---|---|
 | `make` / `make build` | debug build |
 | `make app` | release bundle at `dist/GeminiUsageBar.app` |
-| `UNIVERSAL=1 make app` | universal (arm64 + x86_64) bundle |
+| `UNIVERSAL=1 make app` | universal (arm64 + x86_64) bundle — only needed for Intel Macs |
 | `make run` | build the bundle and (re)launch it |
 | `make install` | build, install and launch |
 | `make check` | fixture-based checks (`swift run GeminiUsageChecks`) |
@@ -152,6 +152,11 @@ make install
 runtime instead of ad-hoc signing), `VERSION` and `BUILD_NUMBER`. The app is built and signed on
 your Mac, so Gatekeeper doesn't get in the way; if you copy it to another Mac, open it with
 right-click → Open the first time.
+
+The default build is native Apple silicon (arm64). On Apple silicon a universal build also runs
+the arm64 slice. Don't force its Intel slice (`arch -x86_64 …` or Get Info → "Open using
+Rosetta"). Rosetta would run it, and macOS 27 then warns that the app "includes a component that
+will not open in macOS 28".
 
 ## Command line
 

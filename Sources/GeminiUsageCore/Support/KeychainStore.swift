@@ -42,6 +42,17 @@ public enum KeychainStore {
         return String(data: data, encoding: .utf8)
     }
 
+    /// Whether an item exists for `account`. Asks for attributes only (never the secret), so it does
+    /// not trigger a Keychain access prompt even when the item's ACL no longer matches this binary
+    /// (ad-hoc signed rebuilds).
+    public static func exists(account: String, service: String = KeychainStore.service) -> Bool {
+        var query = baseQuery(account: account, service: service)
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
+    }
+
     /// Removes the item; succeeds silently when there is none.
     public static func delete(account: String, service: String = KeychainStore.service) {
         let query = baseQuery(account: account, service: service)

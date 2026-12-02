@@ -477,8 +477,9 @@ final class UsageStore: ObservableObject {
         guard settings.credentialSource != .manual else { return }
         let account = Self.manualCookieAccount
         Task { [weak self] in
+            // Attributes only: reading the secret here could raise a Keychain prompt at launch.
             let stored = await Task.detached(priority: .utility) {
-                KeychainStore.load(account: account) != nil
+                KeychainStore.exists(account: account)
             }.value
             if stored {
                 self?.hasManualCookie = true
