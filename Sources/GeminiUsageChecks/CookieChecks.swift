@@ -206,8 +206,8 @@ enum CookieChecks {
 
     // MARK: - Chromium family
 
-    static let katPassword = "kat-password-not-real"
-    /// openssl enc -aes-128-cbc -K <PBKDF2(katPassword)> -iv 2020…20 of SHA-256(".google.com") + "kat-cookie-value".
+    static let katStorageInput = "kat-password-not-real"
+    /// openssl enc -aes-128-cbc -K <PBKDF2(katStorageInput)> -iv 2020…20 of SHA-256(".google.com") + "kat-cookie-value".
     static let katV24Ciphertext = "17657278c9a28fc4b1be7004b8de9c33f7c595fc889e4c94276b31d17d4d694608cd3149c489c2293f5b3ed8b94d21b2f6cfe24603f1156bba429370b7043b78"
     /// Same key, plaintext "kat-v23-value" (no domain hash before DB version 24).
     static let katV23Ciphertext = "9f16b3d0f73a0ad4edc20a31d6316e45"
@@ -215,10 +215,10 @@ enum CookieChecks {
     static func chromiumImport(_ t: CheckRunner) {
         t.suite("Cookies: Chromium import") {
             // Known-answer vectors computed with Python hashlib + openssl, independent of this code.
-            t.expectEqual(CookieCryptoFixture.hex(CookieCryptoFixture.pbkdf2Key(katPassword)), "588b48c12e099a8ad0a0d9778bcee1c9",
+            t.expectEqual(CookieCryptoFixture.hex(CookieCryptoFixture.pbkdf2Key(katStorageInput)), "588b48c12e099a8ad0a0d9778bcee1c9",
                           "PBKDF2-HMAC-SHA1 known answer")
             t.expectEqual(
-                CookieCryptoFixture.chromiumEncryptedValue("kat-cookie-value", hostKey: ".google.com", password: katPassword, databaseVersion: 24),
+                CookieCryptoFixture.chromiumEncryptedValue("kat-cookie-value", hostKey: ".google.com", storageInput: katStorageInput, databaseVersion: 24),
                 Data("v10".utf8) + CookieCryptoFixture.data(hex: katV24Ciphertext),
                 "fixture encryption matches openssl"
             )
@@ -226,8 +226,8 @@ enum CookieChecks {
             let scratch = try CookieScratch()
             defer { scratch.remove() }
             let chromeRoot = "Library/Application Support/Google/Chrome"
-            func encrypted(_ value: String, _ host: String, version: Int = 24, password: String = katPassword) -> Data {
-                CookieCryptoFixture.chromiumEncryptedValue(value, hostKey: host, password: password, databaseVersion: version)
+            func encrypted(_ value: String, _ host: String, version: Int = 24, storageInput: String = katStorageInput) -> Data {
+                CookieCryptoFixture.chromiumEncryptedValue(value, hostKey: host, storageInput: storageInput, databaseVersion: version)
             }
             typealias Row = CookieDatabaseFixture.ChromiumRow
 
@@ -287,7 +287,7 @@ enum CookieChecks {
             let opera = try CookieSQLiteWriter(path: scratch.homeFile("Library/Application Support/com.operasoftware.Opera/Cookies"))
             try opera.exec(CookieDatabaseFixture.legacyChromiumSchema)
             try opera.exec("INSERT INTO meta VALUES('version','9');")
-            try CookieDatabaseFixture.insertChromium(Row(host: ".google.com", name: "SID", encrypted: encrypted("opera-sid", ".google.com", version: 9, password: "opera-test-password"), expires: future, httpOnly: true, created: 1), into: opera, layout: .legacy)
+            try CookieDatabaseFixture.insertChromium(Row(host: ".google.com", name: "SID", encrypted: encrypted("opera-sid", ".google.com", version: 9, storageInput: "opera-storage-fixture"), expires: future, httpOnly: true, created: 1), into: opera, layout: .legacy)
             try CookieDatabaseFixture.insertChromium(Row(host: "google.com", name: "NID", value: "opera-nid", expires: future, secure: false, created: 2), into: opera, layout: .legacy)
             opera.close()
 
@@ -296,8 +296,8 @@ enum CookieChecks {
             let importer = BrowserCookieImporter(homeDirectory: scratch.home, temporaryDirectory: tempRoot) { kind in
                 log.record(kind.rawValue, note: CookieLookupLog.describeTempRoot(tempRoot))
                 switch kind {
-                case .chrome, .brave: return katPassword
-                case .opera: return "opera-test-password"
+                case .chrome, .brave: return katStorageInput
+                case .opera: return "opera-storage-fixture"
                 default: throw UsageError.keychain("unexpected lookup")
                 }
             }
@@ -349,7 +349,7 @@ enum CookieChecks {
             let lazyLog = CookieLookupLog()
             let lazy = BrowserCookieImporter(homeDirectory: scratch.home, temporaryDirectory: tempRoot) { kind in
                 lazyLog.record(kind.rawValue)
-                return katPassword
+                return katStorageInput
             }
             let profile2Cookies = try lazy.cookies(for: profiles[1], domainSuffixes: ["google.com"])
             t.expectEqual(profile2Cookies.map(\.value), ["plain-profile2-sid"])
@@ -369,7 +369,7 @@ enum CookieChecks {
             t.expectEqual(CookieHeaderBuilder.header(for: usageURL, from: operaCookies, now: now), "SID=opera-sid; NID=opera-nid")
 
             // Failures.
-            let wrong = BrowserCookieImporter(homeDirectory: scratch.home, temporaryDirectory: tempRoot) { _ in "wrong-password" }
+            let wrong = BrowserCookieImporter(homeDirectory: scratch.home, temporaryDirectory: tempRoot) { _ in "wrong-storage-input" }
             t.expectThrows("wrong Safe Storage password", {
                 _ = try wrong.cookies(for: chromeDefault, domainSuffixes: ["google.com"])
             }, where: { error in

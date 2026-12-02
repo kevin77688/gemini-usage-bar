@@ -89,13 +89,13 @@ final class CookieLookupLog: @unchecked Sendable {
 // MARK: - Chromium "v10" encryption (independent of GeminiUsageCore's decryptor)
 
 enum CookieCryptoFixture {
-    static func pbkdf2Key(_ password: String) -> Data {
-        let passwordBytes = Array(password.utf8).map { CChar(bitPattern: $0) }
+    static func pbkdf2Key(_ input: String) -> Data {
+        let inputBytes = Array(input.utf8).map { CChar(bitPattern: $0) }
         let salt = Array("saltysalt".utf8)
         var key = [UInt8](repeating: 0, count: 16)
         let keyCount = key.count
         let status = CCKeyDerivationPBKDF(
-            CCPBKDFAlgorithm(kCCPBKDF2), passwordBytes, passwordBytes.count, salt, salt.count,
+            CCPBKDFAlgorithm(kCCPBKDF2), inputBytes, inputBytes.count, salt, salt.count,
             CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), 1003, &key, keyCount
         )
         precondition(status == Int32(kCCSuccess))
@@ -130,11 +130,11 @@ enum CookieCryptoFixture {
     }
 
     /// `encrypted_value` as Chromium on macOS writes it: "v10" + AES(SHA-256(host_key) [v24+] + value).
-    static func chromiumEncryptedValue(_ value: String, hostKey: String, password: String, databaseVersion: Int) -> Data {
+    static func chromiumEncryptedValue(_ value: String, hostKey: String, storageInput: String, databaseVersion: Int) -> Data {
         var plaintext = Data()
         if databaseVersion >= 24 { plaintext.append(sha256(Data(hostKey.utf8))) }
         plaintext.append(Data(value.utf8))
-        return Data("v10".utf8) + aes128CBCEncrypt(plaintext, key: pbkdf2Key(password))
+        return Data("v10".utf8) + aes128CBCEncrypt(plaintext, key: pbkdf2Key(storageInput))
     }
 
     static func hex(_ data: Data) -> String {
