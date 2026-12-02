@@ -11,5 +11,9 @@ MainActor.assumeIsolated {
     let delegate = AppDelegate()
     app.delegate = delegate
     app.setActivationPolicy(.accessory)
-    app.run()
+    // NSApplication.delegate is weak: keep the delegate alive for as long as the app runs
+    // (an optimised build may otherwise release it right after the assignment).
+    withExtendedLifetime(delegate) {
+        app.run()
+    }
 }
