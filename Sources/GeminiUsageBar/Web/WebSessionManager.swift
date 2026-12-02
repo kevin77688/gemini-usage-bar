@@ -35,32 +35,51 @@ final class WebSessionManager: NSObject, ObservableObject {
 
     /// One persistent store for the whole app (created lazily so previews/CLI runs never touch WebKit).
     private lazy var dataStore: WKWebsiteDataStore = .default()
-    private var loginController: WebLoginWindowController?
-    private var loginHandlers: [(Bool) -> Void] = []
+    /// The open sign-in window, if any.
+    private var loginWindow: LoginWindow?
+    /// Callers waiting for each window's outcome, by window id (a replaced window's callers still
+    /// hear how it ended).
+    private var loginHandlers: [Int: [(Bool) -> Void]] = [:]
+    private var lastLoginWindowID = 0
     private var sessionRefreshTask: Task<Bool, Never>?
+
+    private struct LoginWindow {
+        let id: Int
+        let controller: WebLoginWindowController
+    }
 
     override init() {
         super.init()
     }
 
-    /// Opens a window with a WKWebView at gemini.google.com/u/<n>/usage. When the usage page is
-    /// reached with a Google session, closes itself and calls `onFinish(true)`; closing the window
-    /// early calls `onFinish(false)`.
+    /// Opens a window with a WKWebView at gemini.google.com/u/<n>/usage. When a signed-in page of
+    /// account n is reached, closes itself and calls `onFinish(true)`; closing the window early calls
+    /// `onFinish(false)`. If a session already exists, success also needs a pass through Google's
+    /// sign-in (see `WebLoginWindowController`). A window already open for another account is
+    /// cancelled (its callers get `false`) and replaced.
     func presentLogin(accountIndex: Int, onFinish: @escaping (Bool) -> Void) {
-        loginHandlers.append(onFinish)
-        if let loginController {
-            // Already open: bring it forward; every caller is told about the single outcome.
-            loginController.show()
-            return
+        let accountIndex = max(0, accountIndex)
+        if let open = loginWindow {
+            if open.controller.accountIndex == accountIndex {
+                // Already open: bring it forward; every caller is told about the single outcome.
+                loginHandlers[open.id, default: []].append(onFinish)
+                open.controller.show()
+                return
+            }
+            cancelLoginWindow()
         }
+        lastLoginWindowID += 1
+        let id = lastLoginWindowID
+        loginHandlers[id] = [onFinish]
         let controller = WebLoginWindowController(
-            startURL: GeminiWebClient.usageURL(accountIndex: accountIndex),
+            accountIndex: accountIndex,
+            sessionExists: hasSession,
             dataStore: dataStore,
             userAgent: Self.safariUserAgent
         ) { [weak self] success in
-            self?.loginWindowDidFinish(success: success)
+            self?.loginWindowDidFinish(id: id, success: success)
         }
-        loginController = controller
+        loginWindow = LoginWindow(id: id, controller: controller)
         isLoginWindowOpen = true
         controller.show()
     }
@@ -104,21 +123,23 @@ final class WebSessionManager: NSObject, ObservableObject {
         updateHasSession(Self.hasGoogleSession(in: cookies))
     }
 
-    /// Removes Google cookies/website data from the app's WebKit store.
+    /// Removes all website data (cookies, storage, caches) from the app's WebKit store: Google's, and
+    /// that of every other site visited in the sign-in window, such as a Workspace identity
+    /// provider whose session would otherwise sign the user straight back in.
     func signOut() async {
         // A sign-in window that is still open would immediately recreate the session.
-        loginController?.cancel()
-
-        let types = WKWebsiteDataStore.allWebsiteDataTypes()
-        let records = await dataStore.dataRecords(ofTypes: types)
-        let googleRecords = records.filter { Self.isGoogleSiteName($0.displayName) }
-        if !googleRecords.isEmpty {
-            await dataStore.removeData(ofTypes: types, for: googleRecords)
+        cancelLoginWindow()
+        // A hidden session refresh ignores cancellation and could write cookies back after the
+        // wipe: let it finish first.
+        while let running = sessionRefreshTask {
+            _ = await running.value
         }
 
-        // Belt and braces: drop any Google cookie the record pass did not cover.
+        await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+
+        // Belt and braces: no cookie may survive.
         let cookieStore = dataStore.httpCookieStore
-        for cookie in await cookieStore.allCookies() where Self.isGoogleSiteName(cookie.domain) {
+        for cookie in await cookieStore.allCookies() {
             await cookieStore.deleteCookie(cookie)
         }
         await reloadSessionState()
@@ -126,11 +147,25 @@ final class WebSessionManager: NSObject, ObservableObject {
 
     // MARK: - Private
 
-    private func loginWindowDidFinish(success: Bool) {
-        loginController = nil
+    /// Closes the open sign-in window, if any; its callers hear `false` on the next turn. It is
+    /// detached right away, so a new `presentLogin` opens a fresh window.
+    private func cancelLoginWindow() {
+        guard let open = loginWindow else { return }
+        loginWindow = nil
         isLoginWindowOpen = false
-        let handlers = loginHandlers
-        loginHandlers.removeAll()
+        open.controller.cancel()
+    }
+
+    private func loginWindowDidFinish(id: Int, success: Bool) {
+        let isCurrent = loginWindow?.id == id
+        if isCurrent {
+            loginWindow = nil
+            isLoginWindowOpen = false
+        }
+        // A window detached by `cancelLoginWindow` (sign-out, or replaced by another account's)
+        // reports `false` even if it succeeded just before.
+        let success = success && isCurrent
+        let handlers = loginHandlers.removeValue(forKey: id) ?? []
         if success {
             updateHasSession(true)
         } else {
@@ -170,13 +205,6 @@ final class WebSessionManager: NSObject, ObservableObject {
             isSecure: cookie.isSecure,
             isHTTPOnly: cookie.isHTTPOnly
         )
-    }
-
-    /// Website-data record names / cookie domains that belong to a Google sign-in
-    /// (google.com, google.<cc>, accounts.youtube.com is part of Google's SetSID chain).
-    nonisolated static func isGoogleSiteName(_ name: String) -> Bool {
-        let lower = name.lowercased()
-        return lower.contains("google") || lower.contains("youtube")
     }
 
     nonisolated static func isSignInPage(_ url: URL?) -> Bool {

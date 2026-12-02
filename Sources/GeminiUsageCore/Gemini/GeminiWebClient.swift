@@ -56,7 +56,8 @@ public final class GeminiWebClient: @unchecked Sendable {
 
     /// - Parameters:
     ///   - session: defaults to an ephemeral session with `httpShouldSetCookies = false`
-    ///     (cookies are passed explicitly via the Cookie header).
+    ///     (cookies are passed explicitly via the Cookie header), a 20 s idle timeout and a 60 s
+    ///     limit per request.
     ///   - queries: tried in order; a 404 (retired signature) or schema drift moves to the next.
     public init(session: URLSession? = nil, queries: [GeminiQuery] = GeminiQuery.defaults) {
         if let session {
@@ -66,10 +67,20 @@ public final class GeminiWebClient: @unchecked Sendable {
             config.httpShouldSetCookies = false
             config.httpCookieAcceptPolicy = .never
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            // Idle timeout: restarts whenever bytes arrive.
             config.timeoutIntervalForRequest = 20
+            // Whole-request limit, so a response that keeps trickling in cannot hold a refresh (and
+            // the Refresh button) indefinitely; 60 s still lets the ≈950 KB /usage page load on a
+            // slow link. Surfaces as URLError.timedOut → `.network`.
+            config.timeoutIntervalForResource = 60
             self.session = URLSession(configuration: config)
         }
         self.queries = queries
+    }
+
+    /// The configuration of the session requests go through (a copy; e.g. to inspect timeouts).
+    public var sessionConfiguration: URLSessionConfiguration {
+        session.configuration
     }
 
     /// `https://gemini.google.com/u/<n>/usage`
@@ -296,7 +307,7 @@ final class GeminiRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Se
             completionHandler(nil)
             return
         }
-        guard Self.accountIndexInURL(target) == accountIndex else {
+        guard GeminiWebClient.accountIndex(in: target) == accountIndex else {
             block(.signedOut("Google account \(accountIndex) is not signed in to Gemini — sign in again or choose another account."))
             completionHandler(nil)
             return
@@ -315,19 +326,5 @@ final class GeminiRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Se
         lock.withLock {
             if blocked == nil { blocked = error }
         }
-    }
-
-    /// `/u/<n>/…` (or `?authuser=<n>`); URLs without either address the default account 0.
-    static func accountIndexInURL(_ url: URL) -> Int {
-        let components = url.path.split(separator: "/")
-        if components.count >= 2, components[0] == "u", let index = Int(components[1]) {
-            return index
-        }
-        if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-           let value = items.first(where: { $0.name == "authuser" })?.value,
-           let index = Int(value) {
-            return index
-        }
-        return 0
     }
 }

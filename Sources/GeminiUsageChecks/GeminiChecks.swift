@@ -8,7 +8,10 @@ enum GeminiChecks {
         parserTolerance(t)
         usagePageHTML(t)
         urlEncoding(t)
+        accountIndexes(t)
+        signInFlow(t)
         fetchChain(t)
+        sessionConfiguration(t)
     }
 }
 
@@ -431,6 +434,165 @@ private extension GeminiChecks {
     }
 }
 
+// MARK: - Account index and the sign-in window's rules
+
+private extension GeminiChecks {
+    static func url(_ text: String) -> URL {
+        URL(string: text)!
+    }
+
+    static func accountIndexes(_ t: CheckRunner) {
+        t.suite("Gemini account index in URLs") {
+            let cases: [(String, Int)] = [
+                ("https://gemini.google.com/u/1/usage", 1),
+                ("https://gemini.google.com/u/0/app", 0),
+                ("https://gemini.google.com/u/3", 3),
+                ("https://gemini.google.com/u/12/app?hl=en#chat", 12),
+                ("https://gemini.google.com/app", 0),
+                ("https://gemini.google.com/", 0),
+                ("https://gemini.google.com", 0),
+                ("https://gemini.google.com/app?authuser=2", 2),
+                ("https://gemini.google.com/usage?hl=en&authuser=4", 4),
+                ("https://gemini.google.com/u/1/app?authuser=2", 1),      // the path wins
+                ("https://gemini.google.com/app?authuser=someone%40example.com", 0),
+                ("https://gemini.google.com/u/x/app", 0),
+                ("https://gemini.google.com/u/x/app?authuser=3", 3),
+                ("https://gemini.google.com/u/-1/app", 0),
+                ("https://gemini.google.com/app?authuser=-2", 0),
+                ("https://gemini.google.com/x/u/2/app", 0),                // /u/ must come first
+                ("https://gemini.google.com/user/2/app", 0),
+            ]
+            for (text, expected) in cases {
+                t.expectEqual(GeminiWebClient.accountIndex(in: url(text)), expected, text)
+            }
+            for index in 0...4 {
+                t.expectEqual(GeminiWebClient.accountIndex(in: GeminiWebClient.usageURL(accountIndex: index)), index, "usage URL \(index)")
+                t.expectEqual(GeminiWebClient.accountIndex(in: GeminiWebClient.graphQLURL(accountIndex: index, query: .current)), index, "GraphQL URL \(index)")
+            }
+        }
+
+        t.suite("Gemini add-account sign-in URL") {
+            let addSession = GeminiWebClient.addSessionURL(accountIndex: 1)
+            t.expectEqual(addSession.absoluteString, "https://accounts.google.com/AddSession?continue=https%3A%2F%2Fgemini.google.com%2Fu%2F1%2Fusage")
+            t.expectEqual(addSession.host, "accounts.google.com")
+            t.expectEqual(addSession.path, "/AddSession")
+            let items = URLComponents(url: addSession, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            t.expectEqual(items.map(\.name), ["continue"])
+            t.expectEqual(items.first?.value, GeminiWebClient.usageURL(accountIndex: 1).absoluteString, "continues to account 1's usage page")
+            t.expectEqual(GeminiWebClient.addSessionURL(accountIndex: -3), GeminiWebClient.addSessionURL(accountIndex: 0), "negative index clamps to 0")
+        }
+    }
+
+    static func signInFlow(_ t: CheckRunner) {
+        let addAccount1 = GeminiWebClient.addSessionURL(accountIndex: 1)
+
+        t.suite("Sign-in window: first sign-in") {
+            // Account 0, no session yet: the first signed-in account-0 page is success (any path).
+            var flow = GeminiSignInFlow(accountIndex: 0, sessionExisted: false)
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/0/usage")), .signedIn)
+            flow = GeminiSignInFlow(accountIndex: 0, sessionExisted: false)
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/app")), .signedIn, "no /u/ = account 0")
+
+            // Account 1 in a fresh store: Google lands on account 0 after the first sign-in -> offer
+            // the add-account sign-in once; landing on /u/1/ (any path) is success.
+            flow = GeminiSignInFlow(accountIndex: 1, sessionExisted: false)
+            flow.noteNavigation(to: url("https://accounts.google.com/v3/signin/identifier?continue=x"))
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/0/app")),
+                          .offerAddAccount(opened: 0, addAccountURL: addAccount1))
+            t.expect(flow.offeredAddAccount)
+            flow.noteNavigation(to: addAccount1)
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/1/app")), .signedIn)
+        }
+
+        t.suite("Sign-in window: Google has no such account") {
+            // Offered once, never again (no loop): later mismatches only explain.
+            var flow = GeminiSignInFlow(accountIndex: 3, sessionExisted: false)
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/0/app")),
+                          .offerAddAccount(opened: 0, addAccountURL: GeminiWebClient.addSessionURL(accountIndex: 3)))
+            flow.noteNavigation(to: GeminiWebClient.addSessionURL(accountIndex: 3))
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/1/usage")), .accountUnavailable(opened: 1))
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/app")), .accountUnavailable(opened: 0))
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/app?authuser=2")), .accountUnavailable(opened: 2))
+            // ...but the right account still succeeds if the user gets there.
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/3/app")), .signedIn)
+
+            // Negative indexes are account 0.
+            var clamped = GeminiSignInFlow(accountIndex: -2, sessionExisted: false)
+            t.expectEqual(clamped.accountIndex, 0)
+            t.expectEqual(clamped.verdict(forSignedInPage: url("https://gemini.google.com/u/0/usage")), .signedIn)
+        }
+
+        t.suite("Sign-in window: Sign In Again") {
+            // Session for account 0 exists and the user wants account 1 (the UX-1 scenario):
+            // /u/1/usage is redirected to /u/0/app -> add-account sign-in -> /u/1/usage = success.
+            var flow = GeminiSignInFlow(accountIndex: 1, sessionExisted: true)
+            t.expect(flow.requiresSignInNavigation)
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/0/app")),
+                          .offerAddAccount(opened: 0, addAccountURL: addAccount1))
+            flow.noteNavigation(to: addAccount1)
+            t.expect(flow.passedThroughSignIn)
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/1/usage")), .signedIn)
+
+            // Already signed in to the wanted account: no auto-close until a pass through Google's sign-in.
+            flow = GeminiSignInFlow(accountIndex: 0, sessionExisted: true)
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/0/usage")), .alreadySignedIn)
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/app")), .alreadySignedIn)
+            for other in [
+                "https://gemini.google.com/u/0/usage",
+                "https://www.google.com/",
+                "https://myaccount.google.com/",
+                "http://accounts.google.com/ServiceLogin",            // not https
+                "https://accounts.google.com.example.invalid/",
+                "https://notaccounts.google.com/",
+            ] {
+                flow.noteNavigation(to: url(other))
+            }
+            flow.noteNavigation(to: nil)
+            t.expect(!flow.passedThroughSignIn, "only https://accounts.google.com counts")
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/0/usage")), .alreadySignedIn)
+            t.expect(!flow.offeredAddAccount, "the right account never triggers the add-account offer")
+            flow.noteNavigation(to: url("https://ACCOUNTS.google.com/AccountChooser?continue=x"))
+            t.expect(flow.passedThroughSignIn)
+            t.expectEqual(flow.verdict(forSignedInPage: url("https://gemini.google.com/u/0/usage")), .signedIn)
+        }
+
+        t.suite("Sign-in window: navigation policy") {
+            for text in [
+                "https://accounts.google.com/v3/signin/identifier",
+                "https://gemini.google.com/u/1/usage",
+                "https://login.microsoftonline.com/common/oauth2",
+                "HTTPS://accounts.google.com/",
+                "about:blank",
+                "about:srcdoc",
+            ] {
+                t.expect(GeminiSignInFlow.allowsMainFrameNavigation(to: url(text)), "allowed: \(text)")
+            }
+            for text in [
+                "data:text/html,<form>password</form>",
+                "javascript:alert(1)",
+                "http://accounts.google.com/",
+                "file:///etc/hosts",
+                "blob:https://gemini.google.com/1234",
+                "mailto:someone@example.com",
+                "itms-apps://apps.apple.com/",
+            ] {
+                let target = URL(string: text) ?? url("data:,")
+                t.expect(!GeminiSignInFlow.allowsMainFrameNavigation(to: target), "cancelled: \(text)")
+            }
+            t.expect(!GeminiSignInFlow.allowsMainFrameNavigation(to: nil), "no URL: cancelled")
+
+            // window.open / target=_blank: only https pages asked for by the main frame load in place.
+            t.expect(GeminiSignInFlow.loadsNewWindowRequest(to: url("https://support.google.com/accounts"), fromMainFrame: true))
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("https://support.google.com/accounts"), fromMainFrame: false), "subframe")
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("data:text/html,fake"), fromMainFrame: true), "data:")
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("data:text/html,fake"), fromMainFrame: false), "data: from a subframe")
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("http://example.com/"), fromMainFrame: true), "http:")
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: url("about:blank"), fromMainFrame: true), "about:blank has nothing to load")
+            t.expect(!GeminiSignInFlow.loadsNewWindowRequest(to: nil, fromMainFrame: true), "no URL")
+        }
+    }
+}
+
 // MARK: - Fetch chain (stubbed HTTP)
 
 private extension GeminiChecks {
@@ -614,6 +776,14 @@ private extension GeminiChecks {
                 t.expect(false, "account switch redirect -> signedOut, got \(String(describing: run.result))")
             }
             t.expectEqual(run.requests.count, 1)
+
+            // The same account named by authuser= instead of /u/<n>/ is followed.
+            run = fetch(GeminiCredentials(cookieHeader: fakeCookie, userAgent: fakeUserAgent, accountIndex: 1)) { request in
+                if request.url?.path.hasSuffix("/moved") == true { return .json(GeminiFixtures.currentQuerySignedIn) }
+                return .redirect(to: "https://gemini.google.com/_/BardChatUi/moved?authuser=1")
+            }
+            t.expectEqual(usage(of: run.result)?.path, .graphQL, "authuser=1 redirect followed for account 1")
+            t.expectEqual(run.requests.count, 2)
         }
 
         t.suite("Gemini fetch chain: request shape") {
@@ -635,6 +805,31 @@ private extension GeminiChecks {
                 t.expectEqual(request.value(forHTTPHeaderField: "Accept-Language"), "en-US,en;q=0.9")
                 t.expectEqual(request.value(forHTTPHeaderField: "Referer"), "https://gemini.google.com/")
             }
+        }
+    }
+}
+
+// MARK: - Default session
+
+private extension GeminiChecks {
+    static func sessionConfiguration(_ t: CheckRunner) {
+        t.suite("Gemini default session") {
+            let client = GeminiWebClient()
+            let config = client.sessionConfiguration
+            // timeoutIntervalForRequest is an idle timeout (restarts on every byte); the resource
+            // timeout caps the whole request so a trickling response cannot block refreshes.
+            t.expectEqual(config.timeoutIntervalForRequest, 20, "idle timeout")
+            t.expectEqual(config.timeoutIntervalForResource, 60, "whole-request limit")
+            t.expectEqual(config.httpShouldSetCookies, false)
+            t.expectEqual(config.httpCookieAcceptPolicy, .never)
+            t.expectEqual(config.requestCachePolicy, .reloadIgnoringLocalCacheData)
+
+            // A session passed in is used as is.
+            let stubSession = GeminiStubURLProtocol.makeSession()
+            defer { stubSession.invalidateAndCancel() }
+            let custom = GeminiWebClient(session: stubSession).sessionConfiguration
+            t.expectEqual(custom.timeoutIntervalForRequest, 10, "caller's session kept")
+            t.expect(custom.protocolClasses?.contains { $0 == GeminiStubURLProtocol.self } == true, "caller's protocol classes kept")
         }
     }
 }
