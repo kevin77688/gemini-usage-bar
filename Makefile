@@ -4,7 +4,7 @@
 #   make app        release bundle at dist/GeminiUsageBar.app (UNIVERSAL=1 for arm64 + x86_64)
 #   make run        build the bundle and (re)launch it
 #   make install    build, copy to /Applications (or ~/Applications) and launch
-#   make check      fixture checks for the core library
+#   make check      build everything (the app too), then run the fixture checks
 #   make preview    render the popover in every preview state into dist/previews/
 #   make icon       regenerate Resources/AppIcon.icns
 #   make clean      remove build products (.build and dist)
@@ -36,7 +36,10 @@ run: app
 install:
 	./scripts/install.sh
 
+# `swift run` alone builds only the checks and the core library; build the app target first so
+# a compile error there fails `make check` too.
 check:
+	swift build
 	swift run GeminiUsageChecks
 
 preview:

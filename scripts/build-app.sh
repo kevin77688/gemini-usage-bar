@@ -6,9 +6,15 @@
 # Environment:
 #   UNIVERSAL=1             build arm64 + x86_64 and merge them with lipo
 #   CONFIGURATION=debug     build configuration (default: release)
-#   CODESIGN_IDENTITY="…"   sign with a real identity (hardened runtime) instead of ad-hoc "-"
+#   CODESIGN_IDENTITY="…"   sign with this identity (plus a secure timestamp) instead of ad-hoc "-"
+#   NOTARY_PROFILE=name     notarize and staple the app; needs a Developer ID CODESIGN_IDENTITY and
+#                           a profile saved with `xcrun notarytool store-credentials name …`
 #   VERSION=1.2.3           override CFBundleShortVersionString
 #   BUILD_NUMBER=42         override CFBundleVersion
+#
+# Every build, ad-hoc or not, is signed with the hardened runtime (no entitlements needed), and the
+# script fails if the signature lacks it. Without it, any process running as the user could inject a
+# library (DYLD_INSERT_LIBRARIES) and inherit the app's Full Disk Access and Keychain permissions.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,6 +31,11 @@ ICON="$ROOT/Resources/AppIcon.icns"
 MIN_MACOS="14.0"
 
 log() { printf '==> %s\n' "$*"; }
+
+if [[ -n "${NOTARY_PROFILE:-}" && "$SIGN_IDENTITY" == "-" ]]; then
+  echo "error: NOTARY_PROFILE needs CODESIGN_IDENTITY=\"Developer ID Application: …\" (ad-hoc builds can't be notarized)" >&2
+  exit 2
+fi
 
 # --- Compile ------------------------------------------------------------------
 BIN_DIRS=()
@@ -90,14 +101,49 @@ shopt -u nullglob
 # --- Sign -----------------------------------------------------------------------
 # Strip extended attributes (Finder info, quarantine) that would invalidate the signature.
 xattr -cr "$APP"
+# Hardened runtime in both cases: CODESIGN_IDENTITY only changes the signer (and adds a timestamp).
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
-  log "Signing ad-hoc"
-  codesign --force --sign - "$APP"
+  log "Signing ad-hoc (hardened runtime)"
+  codesign --force --options runtime --sign - "$APP"
 else
-  log "Signing with \"$SIGN_IDENTITY\""
+  log "Signing with \"$SIGN_IDENTITY\" (hardened runtime)"
   codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
 fi
-codesign --verify --strict --verbose=2 "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
+# Captured first, not piped into `grep -q`: an early grep exit could SIGPIPE codesign under pipefail.
+SIGNATURE_INFO="$(codesign --display --verbose=2 "$APP" 2>&1)"
+if ! grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\([^)]*runtime' <<<"$SIGNATURE_INFO"; then
+  echo "error: $APP is not signed with the hardened runtime:" >&2
+  grep '^CodeDirectory' <<<"$SIGNATURE_INFO" >&2 || true
+  exit 1
+fi
+
+# --- Notarize (optional) --------------------------------------------------------
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+  NOTARY_DIR="$(mktemp -d -t geminiusagebar-notary)"
+  trap 'rm -rf "$NOTARY_DIR"' EXIT
+  NOTARY_ZIP="$NOTARY_DIR/$APP_NAME.zip"
+  ditto -c -k --keepParent "$APP" "$NOTARY_ZIP"
+  log "Notarizing with profile \"$NOTARY_PROFILE\" (this can take a few minutes)"
+  # notarytool's exit status is not relied on: the JSON status decides, and stapling fails without a ticket.
+  NOTARY_RESULT="$(xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json)" || true
+  NOTARY_STATUS="$(plutil -extract status raw -o - - <<<"$NOTARY_RESULT" 2>/dev/null)" || NOTARY_STATUS=""
+  if [[ "$NOTARY_STATUS" != "Accepted" ]]; then
+    echo "error: notarization did not succeed (status: ${NOTARY_STATUS:-unknown})" >&2
+    # The JSON result holds only the submission id, status and message (no credentials).
+    if [[ -n "$NOTARY_RESULT" ]]; then
+      printf '       %s\n' "$NOTARY_RESULT" >&2
+    fi
+    NOTARY_ID="$(plutil -extract id raw -o - - <<<"$NOTARY_RESULT" 2>/dev/null)" || NOTARY_ID=""
+    if [[ -n "$NOTARY_ID" ]]; then
+      echo "       details: xcrun notarytool log $NOTARY_ID --keychain-profile \"$NOTARY_PROFILE\"" >&2
+    fi
+    exit 1
+  fi
+  log "Stapling the notarization ticket"
+  xcrun stapler staple "$APP"
+  xcrun stapler validate "$APP"
+fi
 
 ARCHS="$(lipo -archs "$APP/Contents/MacOS/$APP_NAME")"
 VERSION_STRING="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"

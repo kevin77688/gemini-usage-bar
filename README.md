@@ -18,6 +18,8 @@ Swift, AppKit + SwiftUI, macOS 14+. No Dock icon, no telemetry, no third-party s
  ✦• 24%     orange/red dot: an active incident on a Google status page you track
 ```
 
+While Gemini refreshes are failing, the number is shown uncoloured and its tooltip names the error.
+
 **Popover** (click the sparkle, or press **⌥⌘G** anywhere):
 
 ```
@@ -61,12 +63,17 @@ Refresh Now, Open Gemini Usage Page, Quit. `make preview` renders the popover in
   under / on / over pace tooltip.
 - **Notifications** when a window crosses 25 / 50 / 75 / 90 / 100 % (pick any), when a window you
   had nearly used up resets, and when a tracked service has an incident (and when it is resolved).
+  What was already announced is remembered per Google account and credential, so switching
+  accounts doesn't trigger false "limit reset" alerts.
 - **Menu bar options** — show the 5-hour, weekly, highest or Antigravity number; icon + %, % only or
   icon only; colour-coded or monochrome.
 - **Global shortcut** ⌥⌘G toggles the popover (Carbon hot key — no Accessibility permission).
 - **Open at Login**, light / dark / system appearance, configurable refresh interval (1–30 min).
-- **Multiple Google accounts** — pick the signed-in account index (`/u/0/`, `/u/1/`, …).
-- Keeps showing the last good numbers (with the error underneath) when a refresh fails.
+- **Multiple Google accounts** — pick the signed-in account index (`/u/0/`, `/u/1/`, …); the
+  sign-in window can add the extra accounts.
+- Keeps showing the last good numbers (with the error underneath) when a refresh fails. The menu
+  bar ignores a usage window once its reset time has passed instead of showing the pre-reset
+  number, and the app refreshes shortly after each reset.
 
 ## Connecting your Google account
 
@@ -76,8 +83,9 @@ in Settings → Account:
 
 1. **Sign in with Google (recommended).** Opens a small sign-in window (WebKit) at
    gemini.google.com. The session lives in the app's own WebKit data store, separate from your
-   browsers. The app keeps it fresh by loading the usage page in a hidden web view when Google
-   rotates its short-lived cookies.
+   browsers. The window closes by itself once Gemini is open as the account index chosen in
+   Settings (see below). The app keeps the session fresh by loading the usage page in a hidden web
+   view when Google rotates its short-lived cookies.
 2. **Use browser cookies.** Re-imports the Google cookies from a browser profile on every refresh
    (they are never stored). Supported: Chrome, Arc, Brave, Edge, Chromium, Vivaldi, Opera, Firefox
    and Safari.
@@ -85,16 +93,25 @@ in Settings → Account:
      GeminiUsageBar may use "‹Browser› Safe Storage" — choose **Always Allow**. A rebuilt (re-signed)
      app may be asked again.
    - *Safari* keeps cookies in a protected container: grant GeminiUsageBar **Full Disk Access** in
-     System Settings → Privacy & Security → Full Disk Access.
+     System Settings → Privacy & Security → Full Disk Access. **After every update or rebuild**
+     (`make install`), macOS no longer matches the newly signed app to that grant: the switch
+     still shows on, but the app reports that it can't read Safari's cookies. Select
+     GeminiUsageBar in the list, remove it with **–**, and add it again.
    - *Firefox* needs no permissions.
 3. **Paste a cookie.** Open [gemini.google.com/usage](https://gemini.google.com/usage) in your
    browser, open the developer tools' **Network** tab, reload, right-click the `usage` (or
    `executeQuery`) request → **Copy → Copy as cURL**, and paste the whole thing into
    *Paste cookie…*. The app keeps only the Cookie header, in your macOS Keychain. Google rotates
    session cookies, so a pasted cookie eventually needs pasting again — options 1 and 2 don't.
+   After an update or rebuild, macOS asks once whether GeminiUsageBar may use its own Keychain
+   item — choose **Always Allow**. (With **Deny**, the app shows "No cookie pasted yet" and asks
+   again at the next refresh.)
 
-If you are signed in to several Google accounts, set the account index in Settings (the number in
-`gemini.google.com/u/<n>/`).
+If you are signed in to several Google accounts, set the account index in Settings → Account (the
+number in `gemini.google.com/u/<n>/`). With *Sign in with Google*, pick the index first, then sign
+in. If Google opens a different account because that one isn't signed in to the app yet, the
+sign-in window switches once to Google's "add account" page, so accounts 1–4 can be added right
+there. Google numbers the accounts in the order they were signed in.
 
 ## Antigravity
 
@@ -110,6 +127,11 @@ at most every two minutes (a quota check — no prompt is sent, nothing is consu
 Gemini / Antigravity apps. The Antigravity section only appears when `agy` is found; turn it off in
 Settings → Sources.
 
+On an Apple silicon Mac, `agy` must be the Apple silicon (or universal) build: an Intel-only `agy`
+is skipped and the search moves on to the next location, so the app never runs it under Rosetta.
+`agy` runs as its own responsible process (in macOS privacy terms), so it doesn't inherit
+GeminiUsageBar's privacy permissions, such as Full Disk Access.
+
 ## Service status
 
 | Dashboard | Products you can track |
@@ -119,7 +141,9 @@ Settings → Sources.
 | [AI Studio status](https://aistudio.google.com/status) | link only (no machine-readable feed) |
 
 ✓ = tracked by default. Only the feeds you need are fetched: every 10 minutes, every 3 minutes
-while an incident is active.
+while an incident is active. If one feed can't be loaded, the status section names the tracked
+services it couldn't check and keeps that feed's known incidents until it loads again, rather than
+reporting all clear.
 
 ## Install
 
@@ -132,9 +156,16 @@ cd gemini-usage-bar
 make install
 ```
 
-`make install` builds a release, assembles and ad-hoc signs `GeminiUsageBar.app`, copies it to
-`/Applications` (or `~/Applications` if `/Applications` isn't writable; override with
-`INSTALL_DIR=…`), quits a running copy and launches the new one. Look for the sparkle in the menu bar.
+`make install` builds a release, assembles `GeminiUsageBar.app`, signs it ad hoc with the hardened
+runtime, copies it to `/Applications` (or `~/Applications` if `/Applications` isn't writable;
+override with `INSTALL_DIR=…`), quits a running copy and launches the new one. Look for the
+sparkle in the menu bar.
+
+**After an update** (`git pull && make install`): an ad-hoc signature belongs to one exact build,
+so macOS no longer matches the new app to the permissions you gave the old one. If you use Safari
+cookies, remove GeminiUsageBar from Full Disk Access and add it again; if macOS asks about a
+browser's Safe Storage or the pasted cookie, choose **Always Allow** (details in
+[Connecting your Google account](#connecting-your-google-account)).
 
 | Command | What it does |
 |---|---|
@@ -143,20 +174,33 @@ make install
 | `UNIVERSAL=1 make app` | universal (arm64 + x86_64) bundle — only needed for Intel Macs |
 | `make run` | build the bundle and (re)launch it |
 | `make install` | build, install and launch |
-| `make check` | fixture-based checks (`swift run GeminiUsageChecks`) |
+| `make check` | build every target (the app too), then run the fixture-based checks (`swift run GeminiUsageChecks`) |
 | `make preview` | render the popover (light + dark, every state) into `dist/previews/` |
 | `make icon` | regenerate `Resources/AppIcon.icns` |
 | `make clean` | remove `.build` and `dist` |
 
-`scripts/build-app.sh` also honours `CODESIGN_IDENTITY="Developer ID Application: …"` (hardened
-runtime instead of ad-hoc signing), `VERSION` and `BUILD_NUMBER`. The app is built and signed on
-your Mac, so Gatekeeper doesn't get in the way; if you copy it to another Mac, open it with
-right-click → Open the first time.
+`scripts/build-app.sh` signs every bundle, ad hoc or not, with the **hardened runtime** (no
+entitlements needed) and fails if the signature lacks it. Without it, any program running as you
+could inject code into GeminiUsageBar and use its Keychain and Full Disk Access permissions. The
+script also honours `VERSION`, `BUILD_NUMBER` and `CODESIGN_IDENTITY="Developer ID Application: …"`,
+which signs with your certificate (plus a secure timestamp) instead of ad hoc. With a Developer ID
+identity, `NOTARY_PROFILE` also notarizes the app and staples the ticket:
 
-The default build is native Apple silicon (arm64). On Apple silicon a universal build also runs
-the arm64 slice. Don't force its Intel slice (`arch -x86_64 …` or Get Info → "Open using
-Rosetta"). Rosetta would run it, and macOS 27 then warns that the app "includes a component that
-will not open in macOS 28".
+```sh
+xcrun notarytool store-credentials my-notary-profile    # once; asks for your Apple ID and team
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" NOTARY_PROFILE=my-notary-profile make app
+```
+
+The app is built and signed on your Mac, so Gatekeeper doesn't get in the way. If you copy it to
+another Mac (AirDrop, a download), macOS 15 and later block the first launch of an app that isn't
+notarized: try to open it once, then click **Open Anyway** in System Settings → Privacy & Security
+(on macOS 14, right-click → Open also works). A notarized Developer ID build opens normally.
+
+The default build is native Apple silicon (arm64). A universal build also runs its arm64 slice on
+Apple silicon: the bundle sets `LSRequiresNativeExecution`, so macOS never opens it under Rosetta,
+whether from the Finder, `open` or Open at Login. Don't force the Intel slice with
+`arch -x86_64 …`, which bypasses that setting: Rosetta would run it, and macOS 27 then warns that
+the app "includes a component that will not open in macOS 28".
 
 ## Command line
 
@@ -182,7 +226,8 @@ $APP --list-browsers
   app's WebKit store, so for that source use the running app instead.
 - `--list-browsers` lists browser profiles with a cookie store; it never touches the Keychain.
 
-Exit status: 0 on success, 1 when a check failed, 2 for invalid arguments.
+Exit status: 0 on success, 1 when a check failed, 2 for invalid arguments. An unknown or
+mistyped `--option` also exits with 2 instead of launching the app.
 
 ## Privacy & security
 
@@ -194,20 +239,32 @@ What is stored, and where:
 | Pasted cookie | your login Keychain — generic password, service `com.kevin77688.GeminiUsageBar` |
 | In-app Google sign-in | the app's own WebKit data store (`~/Library/WebKit`, `~/Library/HTTPStorages`, keyed by the bundle id) |
 | Browser cookies | not stored — read into memory on each refresh; the cookie database is copied to a private (0700) temporary folder for reading and deleted immediately |
-| Last good usage numbers (no secrets) | `~/Library/Application Support/GeminiUsageBar/snapshot.json` |
-| Notification bookkeeping | settings (which thresholds already fired) |
+| Last good data (no secrets): usage numbers, plan, **your Google account e-mail**, Antigravity quotas, service status, and which source, account index and browser profile the Gemini numbers came from | `~/Library/Application Support/GeminiUsageBar/snapshot.json` (readable only by you) |
+| Notification bookkeeping | settings (which alerts already fired, per Google account and credential) |
 
 What is sent, and where:
 
 - **gemini.google.com** — the usage requests, with your Google cookies (the same requests the
   Usage page makes).
 - **www.google.com/appsstatus** and **status.cloud.google.com** — public status feeds, no cookies.
-- **accounts.google.com** — only inside the sign-in window.
+- **accounts.google.com**, and the other Google hosts that Google's own pages load — in the
+  sign-in window and, with *Sign in with Google*, in the hidden web view that reloads the usage
+  page to refresh the session. No window is shown for that; when the session has expired, the
+  hidden page ends up on accounts.google.com.
 - **`agy`** talks to Google with its own login; the app only reads its output.
 
 Nothing else: no analytics, no crash reporting, no update checks. Cookie values, Keychain secrets
 and decrypted browser data are never logged, printed or written anywhere else, and never appear in
-error messages. "Sign out" in Settings removes the pasted cookie and the app's Google website data.
+error messages.
+
+**Sign Out** (Settings → Account) deletes the pasted cookie and removes *all* website data from the
+app's private WebKit store, not just Google's: an identity provider's session from a work sign-in
+goes too. It also forgets the chosen browser profile and the browser Safe Storage keys held in
+memory. Your browsers' own cookies and sessions are left alone.
+
+The app is signed with the hardened runtime, so other programs can't inject code into it to borrow
+its Keychain or Full Disk Access permissions. `agy` runs as its own responsible process, so it
+doesn't inherit them either.
 
 ## How it works
 

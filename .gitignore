@@ -11,6 +11,8 @@ DerivedData/
 *.cookies
 cookies.txt
 captures/
+*.har
+*.curl
 
 # Local Claude Code state (agent worktrees, local settings)
 /.claude/
