@@ -97,13 +97,25 @@ in Settings → Account:
    and Safari.
    - *Chromium browsers* encrypt cookies with a key in your login Keychain. macOS asks once whether
      GeminiUsageBar may use "‹Browser› Safe Storage" — choose **Always Allow**. A rebuilt (re-signed)
-     app may be asked again.
-   - *Safari* keeps cookies in a protected container: grant GeminiUsageBar **Full Disk Access** in
-     System Settings → Privacy & Security → Full Disk Access. **After every update or rebuild**
-     (`make install`), macOS no longer matches the newly signed app to that grant: the switch
-     still shows on, but the app reports that it can't read Safari's cookies. Select
-     GeminiUsageBar in the list, remove it with **–**, and add it again.
-   - *Firefox* needs no permissions.
+     app may be asked again. The app only asks for it once it can read the browser's cookie file
+     (see Full Disk Access below). *Firefox* and *Safari* need no Keychain access.
+   - **Full Disk Access.** *Safari* keeps cookies in a protected container on every macOS, and
+     **macOS 27** protects every browser's data folder the same way: Chrome and the other
+     Chromium browsers, and Firefox, too. Such a browser can only be read after you switch
+     GeminiUsageBar on in **System Settings → Privacy & Security → Full Disk Access**; macOS
+     never asks for it. The profile menu and `--list-browsers` mark these profiles
+     "(needs Full Disk Access)": Safari always, the others while macOS hides them from the app.
+     While Firefox's profiles are hidden, it is listed as **Firefox — default profile**, which
+     reads the profile Firefox opens by default once access is granted; while Chrome's are
+     hidden, only its *Default* profile is listed. A profile you picked earlier stays selected
+     and is read again once access is granted.
+     When a read fails for lack of access, the popover's error line (and Settings → Account)
+     offer **Open Privacy Settings…**, which opens that pane. If macOS then asks to quit and
+     reopen GeminiUsageBar, let it.
+   - **After every update or rebuild** (`make install`), macOS no longer matches the newly signed
+     app to the Full Disk Access grant: the switch still shows on, but the app reports that it
+     can't read the browser's cookies. Select GeminiUsageBar in the list, remove it with **–**,
+     and add it again.
 3. **Paste a cookie.** Open [gemini.google.com/usage](https://gemini.google.com/usage) in your
    browser, open the developer tools' **Network** tab, reload, right-click the `usage` (or
    `executeQuery`) request → **Copy → Copy as cURL**, and paste the whole thing into
@@ -192,8 +204,9 @@ override with `INSTALL_DIR=…`), quits a running copy and launches the new one.
 sparkle in the menu bar.
 
 **After an update** (`git pull && make install`): an ad-hoc signature belongs to one exact build,
-so macOS no longer matches the new app to the permissions you gave the old one. If you use Safari
-cookies, remove GeminiUsageBar from Full Disk Access and add it again; if macOS asks about a
+so macOS no longer matches the new app to the permissions you gave the old one. If you read
+cookies from a browser that needs Full Disk Access (Safari on every macOS, any browser on
+macOS 27), remove GeminiUsageBar from Full Disk Access and add it again; if macOS asks about a
 browser's Safe Storage or the pasted cookie, choose **Always Allow** (details in
 [Connecting your Google account](#connecting-your-google-account)).
 
@@ -231,9 +244,11 @@ another Mac (AirDrop, a download), macOS 15 and later block the first launch of 
 notarized: try to open it once, then click **Open Anyway** in System Settings → Privacy & Security
 (on macOS 14, right-click → Open also works). A notarized Developer ID build opens normally.
 
-`make dmg` (and `scripts/make-dmg.sh`) never launches the app: it mounts the new image read-only,
-checks that the app's signature (with the hardened runtime) survived packaging and that the
-Applications shortcut is there, then writes the checksum. With `CODESIGN_IDENTITY` it also signs the
+`make dmg` (and `scripts/make-dmg.sh`) never launches the app: it mounts the new image read-only
+(with `diskutil image attach` where macOS has it, since macOS 27 deprecates `hdiutil attach`;
+otherwise, or if that fails, with `hdiutil attach`), checks that the app's signature (with the
+hardened runtime) survived packaging and that the Applications shortcut is there, then writes the
+checksum. With `CODESIGN_IDENTITY` it also signs the
 disk image, and with `NOTARY_PROFILE` it notarizes and staples the image too.
 
 **Publishing a release:** bump nothing by hand. Push a tag and the workflow uses it as the version
@@ -259,7 +274,7 @@ APP=/Applications/GeminiUsageBar.app/Contents/MacOS/GeminiUsageBar
 
 $APP --help
 $APP --version
-$APP --render-preview /tmp/popover.png [--dark] [--state data|setup|error|incident]
+$APP --render-preview /tmp/popover.png [--dark] [--state data|setup|error|incident|permission]
 $APP --render-icons /tmp/icons.png [--dark]
 $APP --diagnose [gemini|antigravity|status|all]
 $APP --list-browsers
@@ -273,7 +288,20 @@ $APP --list-browsers
   Cookie values are never printed — only cookie names — and the account e-mail is masked
   (`k•••@example.com`). The in-app Google sign-in lives in the app's WebKit store, so for that
   source use the running app instead.
-- `--list-browsers` lists browser profiles with a cookie store; it never touches the Keychain.
+- `--list-browsers` lists browser profiles with a cookie store and marks those that need Full
+  Disk Access, plus the saved choice ("← selected"); it never touches the Keychain.
+
+macOS applies privacy permissions such as Full Disk Access to the app *responsible* for a process.
+Run from a terminal, `--diagnose` and `--list-browsers` have that terminal app's permissions
+(Terminal, iTerm, …), not GeminiUsageBar's, and say so. To run them with GeminiUsageBar's own,
+open the app through LaunchServices and read the output file:
+
+```sh
+open -W -n --stdout "$TMPDIR/gub.txt" -a /Applications/GeminiUsageBar.app --args --diagnose gemini
+cat "$TMPDIR/gub.txt"
+```
+
+(`-n` starts a separate copy for the command even while the menu bar app runs; `-W` waits for it.)
 
 Exit status: 0 on success, 1 when a check failed, 2 for invalid arguments. These exit with 2
 instead of launching the app: an unknown or mistyped `--option`, two actions in one call, an
@@ -344,6 +372,7 @@ Fallback chain, so one change on Google's side doesn't take the app down:
 Auth failures (permission errors, a redirect to accounts.google.com, 401/403) stop the chain and
 show an error whose button depends on the credential source: "Sign in again" (Sign in with
 Google), "Paste New Cookie…" (pasted cookie) or "Retry" (browser cookies: sign in there first).
+A browser that macOS keeps from the app shows "Open Privacy Settings…" (Full Disk Access) instead.
 With the in-app sign-in the app first refreshes the session once in a hidden web view (after a
 failed attempt, not again for 15 minutes). Antigravity comes from
 `agy -p /usage --output-format json`; status from Google's `incidents.json` feeds. The full spec —

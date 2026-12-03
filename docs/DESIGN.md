@@ -191,7 +191,45 @@ runs `AntigravityClient`; polls `GoogleStatusClient`; publishes state → `Statu
   (BE), page sizes (BE), pages: `0x00000100`, cookie count (LE), offsets (LE), cookies:
   size, unk, flags (1 secure, 4 httpOnly), unk, domain/name/path/value offsets, 8 bytes end,
   expiry & creation (LE double, seconds since 2001-01-01). Reading needs Full Disk Access →
-  `UsageError.permissionDenied("Allow Full Disk Access …")` on EPERM.
+  `permissionDenied` on EPERM (wording below). Listed when the file exists or `stat` is denied
+  (never opened for discovery), always flagged `needsFullDiskAccess`.
+- Privacy protection (verified on macOS 27): macOS protects other apps' data folders under TCC's
+  `kTCCServiceSystemPolicyAppDataDetailed`, which never prompts. Without Full Disk Access
+  (`kTCCServiceSystemPolicyAllFiles`, switched on by the user in System Settings), listing or
+  reading `~/Library/Application Support/Firefox` and `…/Google/Chrome` (`profiles.ini`,
+  `Profiles/`, `Local State`, the cookie files) fails with EPERM, while `stat` of some files
+  inside still works. TCC charges the access to the *responsible* process (a terminal app for a
+  CLI run from it; the app itself when opened through LaunchServices). Discovery checks with
+  `stat` plus a read-only, non-blocking `open` that reads nothing
+  (`CookieFileErrors.readability`), never the Keychain:
+  - Chromium: a browser folder that can't be listed, or whose `Local State` can't be read, is
+    protected: every profile found is flagged, and `Default` is listed (flagged) unless `stat`
+    reports its folder and root-level cookie files missing. A protected profile folder is
+    flagged too. Reading a profile whose database can't be found in a protected folder, or
+    can't be copied, throws `permissionDenied` before the Safe Storage key is requested.
+  - Firefox: protected while `profiles.ini` or `Profiles/` exists but can't be read; then a
+    placeholder profile `./default` ("Firefox — default profile", flagged) comes first, and
+    every profile found is flagged. The placeholder ID can't name a real profile (real IDs are
+    standardized relative paths or absolute paths; IDs with "." or ".." components are refused)
+    and is never used as a path: reading it reads the install's default profile
+    (`discover().first`), but never while protected (without `profiles.ini` that may be
+    another profile), when it throws `permissionDenied`. Any profile read while protected fails
+    with `permissionDenied`, not "unknown profile" or "no cookie database".
+  - `BrowserProfile.needsFullDiskAccess` (a discovery result, not part of `id`; decodes as false
+    from data without it). Menus and `--list-browsers` append "(needs Full Disk Access)".
+  - `BrowserProfile.lookup(id, in:)` resolves a saved selection: a listed profile; the Firefox
+    placeholder (once access lists the real profiles: "Firefox — default profile (<first
+    profile>)", still reading the install default; with no Firefox listed: the bare
+    placeholder, whose read says what's wrong); or a saved Chromium/Firefox profile that
+    protection hides, while the list flags a profile of that browser: "<Browser> — <profile>",
+    flagged, so its read fails with Full Disk Access advice rather than "not configured".
+    `availableSelection` (what Settings shows) drops a placeholder with no Firefox listed;
+    `listedID(forSelection:)` names the row a selection reads (menu checkmark, "← selected").
+  - One wording for every browser: `permissionDenied("GeminiUsageBar can't read <Browser>'s
+    cookie file|profiles. Switch GeminiUsageBar on in System Settings → Privacy & Security →
+    Full Disk Access. If it's already on (for example after updating the app), remove
+    GeminiUsageBar from the list and add it again.")`. The re-grant step is there because an
+    ad-hoc signed update no longer matches the existing grant (§4.1).
 - Imported cookies are never persisted; they are re-read on every refresh (Chrome rotates them).
 - `KeychainStore`: `kSecClassGenericPassword`, service `com.kevin77688.GeminiUsageBar`,
   update-or-add, `kSecAttrAccessibleAfterFirstUnlock`.
@@ -204,7 +242,7 @@ runs `AntigravityClient`; polls `GoogleStatusClient`; publishes state → `Statu
   stdin `/dev/null`, cwd `~/Library/Application Support/GeminiUsageBar/agy-workdir` (create),
   env = current env + `AGY_CLI_DISABLE_AUTO_UPDATE=true`, terminate on timeout. agy runs as its own
   responsible process, so it does not inherit the app's privacy (TCC) permissions, e.g. the Full
-  Disk Access granted for Safari cookies. Each stream keeps exactly its first 8 MiB; output beyond
+  Disk Access granted for browser cookies. Each stream keeps exactly its first 8 MiB; output beyond
   that is still read (so agy never blocks on a full pipe) and dropped.
 - When only Intel-only builds were found, `resolveBinary` says so ("agy at <path> is an Intel-only
   build, which would need Rosetta. …") instead of "not found"; the app shows that message even for
@@ -256,7 +294,7 @@ runs `AntigravityClient`; polls `GoogleStatusClient`; publishes state → `Statu
 - An ad-hoc signature's designated requirement is the cdhash, so a rebuilt app no longer matches
   earlier Full Disk Access grants or the pasted cookie's Keychain access list; the README tells
   users to re-grant after an update.
-- Info.plist: `LSUIElement` true, bundle id `com.kevin77688.GeminiUsageBar`, version 1.0.0,
+- Info.plist: `LSUIElement` true, bundle id `com.kevin77688.GeminiUsageBar`, version 1.0.1,
   `LSMinimumSystemVersion` 14.0, `LSRequiresNativeExecution` true (a universal build is never
   opened under Rosetta on Apple silicon), `NSHumanReadableCopyright`.
 
@@ -277,6 +315,16 @@ runs `AntigravityClient`; polls `GoogleStatusClient`; publishes state → `Statu
   2 min; status per §1.3. Refresh 5 s after wake (`NSWorkspace.didWakeNotification`) and when the
   popover opens (each source whose last pass started at least 30 s ago; Antigravity 2 min). Never
   overlap refreshes of the same source.
+- Browser profiles (filesystem only, off the main thread, never the Keychain) are scanned at
+  launch, from Settings / the profile menu (Rescan Browsers), and when the popover opens while
+  browser cookies are in use or the setup card is up (`StoreRules.rescansBrowsersOnPopoverOpen`;
+  each scan makes macOS log a denied access per protected browser folder). That is how a Full
+  Disk Access grant that reaches the running app shows up; macOS may instead ask to quit and
+  reopen the app. `StoreRules.profileScanFinished`: only the latest scan is published, and only
+  a changed list; when a profile the previous list flagged is no longer flagged while browser
+  cookies are in use and the last refresh failed with `permissionDenied`, the refresh runs again.
+  A saved profile resolves through `BrowserProfile.lookup` (§3.2), so one that protection hides
+  fails with `permissionDenied`, not `notConfigured`.
 - Settings changes, debounced (Gemini account, source, profile or switch: 300 ms; agy path or
   switch: 700 ms; tracked status services: 500 ms), start a pass when the inputs differ from the
   latest pass's or that pass's result was dropped, so changing a setting and back (A → B → A)
@@ -392,12 +440,23 @@ runs `AntigravityClient`; polls `GoogleStatusClient`; publishes state → `Statu
   (§4.2), and "Resolved" is trusted, only against a previous check under 6 h old.
 
 ### 4.5 CLI (`app-shell`)
-- `--render-preview <png> [--dark] [--state data|setup|error|incident]` — renders `PopoverView`
-  populated by `PreviewData.makeStore` via `ImageRenderer` at 2× scale.
+- `--render-preview <png> [--dark] [--state data|setup|error|incident|permission]` — renders
+  `PopoverView` populated by `PreviewData.makeStore` via `ImageRenderer` at 2× scale. `setup` lists
+  browsers as macOS 27 does without Full Disk Access; `permission` is a Firefox read that failed
+  for lack of it.
 - `--diagnose [gemini|antigravity|status|all]` — runs the real fetchers with the saved settings
   and prints a redacted summary (plan, percentages, reset times, fetch path, error); never cookies.
   The account e-mail is masked (`k•••@example.com`; "(hidden)" without a name before the `@`).
-- `--list-browsers` — prints detected browser profiles (no Keychain access).
+- `--list-browsers` — prints detected browser profiles (no Keychain access), "(needs Full Disk
+  Access)" for flagged ones and "← selected" for the saved choice; a saved profile that
+  protection hides gets a row of its own (`CommandLineRules.browserListLines`).
+- TCC charges file access to the responsible process: run from a terminal, `--diagnose` and
+  `--list-browsers` have that terminal app's permissions. A process whose parent is launchd
+  (`getppid() == 1`, as after `open`) has the app's own. Run from a terminal, `--list-browsers`
+  ends with a note and `--diagnose` (after a `permissionDenied` browser read) with the command
+  that runs it through LaunchServices (`CommandLineRules.launchServicesCommand`:
+  `open -W -n --stdout "$TMPDIR/…" -a <app> --args … && cat "$TMPDIR/…"`; the output goes to the
+  user's private temporary folder).
 - Also `--help`, `--version` and `--render-icons <png> [--dark]`. Exit status 0 / 1 (a check
   failed) / 2 (invalid arguments). `CommandLineRules.request(for:)` decides: `--help` / `-h` win
   over everything else; otherwise every `--option` must be ours and used where it belongs, or the
@@ -421,7 +480,10 @@ tooltip names the error. Windows past their reset time are left out (§4.2).
 1. **Header** — "Gemini Usage", plan badge pill (`PRO`), account email (secondary, if known),
    refresh spinner.
 2. **Setup card** (when `needsSetup`) — "Connect your Google account": buttons
-   *Sign in with Google*, *Use browser cookies* (menu of detected profiles), *Paste cookie…*.
+   *Sign in with Google*, *Use browser cookies* (menu of detected profiles, flagged ones marked
+   "(needs Full Disk Access)"), *Paste cookie…*. Its note mentions Full Disk Access, with an
+   "Open Privacy Settings…" link, while a listed profile other than Safari is flagged
+   (`StoreRules.setupCardMentionsFullDiskAccess`).
 3. **Gemini app** section — rows for 5-hour ("Current usage · 5-hour") and Weekly: title, reset
    text right-aligned, capsule `UsageBarView` with pace tick + hover tooltip, "42% used" left and
    "1,392 credits left" right (if `showRemainingCredits`). From the reset time on, the bar is grey
@@ -429,7 +491,11 @@ tooltip names the error. Windows past their reset time are left out (§4.2).
    Footer line "Extra usage: Off" linking to the usage page. Error line (orange) when
    `geminiError`; for auth errors its button depends on the credential source: "Sign in again"
    (Sign in with Google, or none), "Paste New Cookie…" (pasted cookie rejected; "Paste Cookie…"
-   when none is stored), "Retry" (browser cookies, re-read on every refresh).
+   when none is stored), "Retry" (browser cookies, re-read on every refresh). A
+   `permissionDenied` browser read shows a short message ("Can't read Firefox's cookies:
+   GeminiUsageBar needs Full Disk Access." plus the re-grant step) with "Open Privacy Settings…"
+   (System Settings → Privacy & Security → Full Disk Access) under it; the menu bar tooltip has
+   the full text.
 4. **Antigravity** section (when enabled and agy is found, a custom agy path is set, or an
    auto-detected agy is unusable, i.e. Intel-only: its message plus "Or set the path of an Apple
    silicon agy in Settings → Sources.") — per group: name + models tooltip, two compact bars
@@ -440,7 +506,10 @@ tooltip names the error. Windows past their reset time are left out (§4.2).
    Links: Workspace / Cloud / AI Studio status pages.
 6. **Footer** — "Updated 1 min ago", buttons: Refresh, Open usage page, Settings (gear), Quit.
 7. **Settings** (inline, toggled by the gear; `ChoicePills` control like ClaudeUsageBar):
-   Account (source picker, browser profile menu, sign in / paste / sign out, account index),
+   Account (source picker, browser profile menu, sign in / paste / sign out, account index;
+   "Open Privacy Settings…" per `StoreRules.offersFullDiskAccessSettings`: the selected profile is
+   flagged, the last read failed with `permissionDenied`, or a profile is to be chosen and a
+   listed one is flagged, not merely because Safari is installed),
    Sources (Gemini app, Antigravity + agy path; the Antigravity subtitle says why an agy that was
    found can't be used), Menu bar (metric, style, colourize), Refresh interval, Reset time
    style, Pace marker, Remaining credits, Notifications (thresholds
