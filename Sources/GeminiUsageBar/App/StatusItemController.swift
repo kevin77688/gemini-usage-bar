@@ -62,6 +62,9 @@ final class StatusItemController: NSObject {
         }
         updatePopoverAppearance()
         store.refreshAll(force: false)
+        // Cheap (filesystem only, off the main thread, never the Keychain): picks up a Full Disk
+        // Access grant made in System Settings, or a browser installed since, without a restart.
+        store.reloadBrowserProfiles()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
         button.highlight(true)

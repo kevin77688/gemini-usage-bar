@@ -43,7 +43,7 @@ struct AccountSetupView: View {
                 .buttonStyle(PillButtonStyle(fullWidth: true))
             }
 
-            Text("Chrome-based browsers ask for Keychain access once. Cookies are only sent to Google.")
+            Text(BrowserAccessText.setupNote(fullDiskAccessNeeded: needsFullDiskAccess))
                 .font(.system(size: 10))
                 .foregroundStyle(Color.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
@@ -61,6 +61,26 @@ struct AccountSetupView: View {
         .onAppear {
             if store.browserProfiles.isEmpty { store.reloadBrowserProfiles() }
         }
+    }
+
+    /// A listed browser profile can only be read with Full Disk Access. Picking one that can't be
+    /// read yet ends in the popover's error line, which offers "Open Privacy Settings…".
+    private var needsFullDiskAccess: Bool {
+        store.browserProfiles.contains(where: \.needsFullDiskAccess)
+    }
+}
+
+/// What the setup card and Settings say about the permissions browser cookies need.
+enum BrowserAccessText {
+    static let settingsDetail = "Re-read on every refresh. Chrome-based browsers ask for Keychain access once. "
+        + "A browser marked “needs Full Disk Access” (Safari, and on macOS 27 every browser: macOS protects their data) "
+        + "can only be read once GeminiUsageBar is switched on in System Settings → Privacy & Security → Full Disk Access."
+
+    static func setupNote(fullDiskAccessNeeded: Bool) -> String {
+        fullDiskAccessNeeded
+            ? "Chrome-based browsers ask for Keychain access once; browsers marked “needs Full Disk Access” need GeminiUsageBar "
+                + "switched on under Privacy & Security → Full Disk Access. Cookies are only sent to Google."
+            : "Chrome-based browsers ask for Keychain access once. Cookies are only sent to Google."
     }
 }
 
@@ -82,7 +102,8 @@ struct BrowserProfilesMenu<MenuLabel: View>: View {
                     .disabled(true)
             } else {
                 ForEach(profiles) { profile in
-                    Toggle(profile.displayName, isOn: Binding(
+                    // "… (needs Full Disk Access)" for profiles macOS privacy protection hides.
+                    Toggle(profile.menuTitle, isOn: Binding(
                         get: { profile.id == selectedID },
                         set: { _ in onSelect(profile) }
                     ))

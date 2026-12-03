@@ -69,6 +69,7 @@ enum CommandLineInterface {
 
       GeminiUsageBar --list-browsers
           List browser profiles that have a cookie store (does not touch the Keychain).
+          Profiles macOS keeps from the app until it has Full Disk Access are marked so.
 
     Exit status: 0 on success, 1 when a check failed, 2 on invalid arguments.
     """
@@ -274,14 +275,16 @@ enum CommandLineInterface {
             return ExitCode.success
         }
         print("Browser profiles with a cookie store (listing them needs no Keychain access):")
-        let width = (profiles.map(\.id.count).max() ?? 0) + 2
-        for profile in profiles {
-            var line = "  " + profile.id.padding(toLength: width, withPad: " ", startingAt: 0) + profile.displayName
-            if profile.browser == .safari { line += "  (needs Full Disk Access)" }
-            if profile.id == selected { line += "  ← selected" }
+        for line in CommandLineRules.browserListLines(profiles, selectedID: selected) {
             print(line)
         }
         return ExitCode.success
+    }
+
+    /// The app bundle to suggest in `open -a …` hints: this one when running from a bundle.
+    static var appBundlePath: String {
+        let bundle = Bundle.main.bundleURL
+        return bundle.pathExtension == "app" ? bundle.path : "/Applications/GeminiUsageBar.app"
     }
 
     // MARK: - --diagnose
@@ -481,12 +484,16 @@ private struct Diagnostics {
         case .browser:
             let importer = BrowserCookieImporter()
             let profiles = importer.availableProfiles()
-            guard let profileID = settings.browserProfileID, let profile = profiles.first(where: { $0.id == profileID }) else {
+            // `lookup` also resolves a saved Firefox default-profile placeholder.
+            guard let profileID = settings.browserProfileID, let profile = BrowserProfile.lookup(profileID, in: profiles) else {
                 line("Credentials", "browser cookies")
                 line("Result", "FAILED — browser profile \(settings.browserProfileID ?? "(none)") not found; run --list-browsers")
                 return .failed
             }
             line("Credentials", "browser cookies — \(profile.displayName)")
+            if profile.needsFullDiskAccess {
+                line("", "(listed as needing Full Disk Access)")
+            }
             if profile.browser != .firefox && profile.browser != .safari {
                 let keychainName = profile.browser == .chrome ? "Chrome" : profile.browser.displayName
                 line("", "(macOS may ask once for Keychain access to “\(keychainName) Safe Storage”)")
@@ -499,6 +506,9 @@ private struct Diagnostics {
                 line("Imported", "\(cookies.count) google.com cookie\(cookies.count == 1 ? "" : "s")")
             } catch {
                 line("Result", "FAILED — \(describe(error))")
+                if case .permissionDenied? = error as? UsageError {
+                    line("", CommandLineRules.fullDiskAccessDiagnoseHint(appPath: CommandLineInterface.appBundlePath))
+                }
                 return .failed
             }
             userAgent = profile.browser.userAgent

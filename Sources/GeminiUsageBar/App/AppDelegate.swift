@@ -112,6 +112,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openURL: { url in
                 NSWorkspace.shared.open(url)
             },
+            openPrivacySettings: { [weak self] in
+                // The profile list is rescanned when the popover opens again after the grant.
+                self?.statusItemController?.closePopover()
+                NSWorkspace.shared.open(AppLinks.fullDiskAccessSettings)
+            },
             refreshNow: {
                 store.refreshAll(force: true)
             },

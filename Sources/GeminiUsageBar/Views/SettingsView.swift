@@ -93,9 +93,16 @@ struct SettingsView: View {
         isChoosingBrowser ? .browser : settings.credentialSource
     }
 
+    /// `BrowserProfile.lookup`, so a saved Firefox default-profile placeholder still shows once
+    /// Full Disk Access lists the real profiles instead.
     private var currentBrowserProfile: BrowserProfile? {
         guard let id = settings.browserProfileID else { return nil }
-        return store.browserProfiles.first { $0.id == id }
+        return BrowserProfile.lookup(id, in: store.browserProfiles)
+    }
+
+    /// The selected profile, or (while choosing) any listed one, needs Full Disk Access.
+    private var showsPrivacySettingsButton: Bool {
+        currentBrowserProfile?.needsFullDiskAccess == true || store.browserProfiles.contains(where: \.needsFullDiskAccess)
     }
 
     private var connectionSummary: String {
@@ -150,7 +157,9 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 BrowserProfilesMenu(
                     profiles: store.browserProfiles,
-                    selectedID: settings.credentialSource == .browser ? settings.browserProfileID : nil,
+                    selectedID: settings.credentialSource == .browser
+                        ? settings.browserProfileID.flatMap { BrowserProfile.listedID(forSelection: $0, in: store.browserProfiles) }
+                        : nil,
                     onSelect: { profile in
                         isChoosingBrowser = false
                         store.useBrowserProfile(profile)
@@ -160,10 +169,15 @@ struct SettingsView: View {
                     Text(currentBrowserProfile?.displayName ?? "Choose a browser profile…")
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                Text("Re-read on every refresh. Chrome-based browsers ask for Keychain access once; Safari needs Full Disk Access.")
+                Text(BrowserAccessText.settingsDetail)
                     .font(.caption2)
                     .foregroundStyle(Color.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
+                if showsPrivacySettingsButton {
+                    Button("Open Privacy Settings…", action: actions.openPrivacySettings)
+                        .buttonStyle(PillButtonStyle())
+                        .help("System Settings → Privacy & Security → Full Disk Access: switch GeminiUsageBar on")
+                }
             }
         case .manual:
             detailRow(store.hasManualCookie ? "Stored in your macOS Keychain." : "Paste the Cookie header from your browser.") {

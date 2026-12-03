@@ -124,6 +124,36 @@ public enum CommandLineRules {
         return "\(first)•••\(email[at...])"
     }
 
+    /// `--list-browsers` rows: id, display name, "(needs Full Disk Access)" for flagged profiles
+    /// and "← selected" for the saved choice (`BrowserProfile.listedID`, so a saved Firefox
+    /// default-profile placeholder marks the profile it reads).
+    public static func browserListLines(_ profiles: [BrowserProfile], selectedID: String?) -> [String] {
+        let width = (profiles.map(\.id.count).max() ?? 0) + 2
+        let selectedRow = selectedID.flatMap { BrowserProfile.listedID(forSelection: $0, in: profiles) }
+        return profiles.map { profile in
+            var line = "  " + profile.id.padding(toLength: width, withPad: " ", startingAt: 0) + profile.displayName
+            if profile.needsFullDiskAccess { line += "  " + BrowserProfile.fullDiskAccessNote }
+            if profile.id == selectedRow { line += "  ← selected" }
+            return line
+        }
+    }
+
+    /// The extra `--diagnose` line for browser cookies that failed with `permissionDenied`. macOS
+    /// attributes file access to the app responsible for the process: run from a terminal, the
+    /// command has that terminal's permissions, not GeminiUsageBar's.
+    /// - Parameter appPath: the GeminiUsageBar.app to launch through LaunchServices.
+    public static func fullDiskAccessDiagnoseHint(appPath: String) -> String {
+        "macOS checks the permissions of the app that launched this command (e.g. Terminal): give that app Full Disk Access, "
+            + "or run `open -n --stdout /tmp/gub-diagnose.txt -a \(shellQuoted(appPath)) --args --diagnose gemini` and read that file."
+    }
+
+    /// `path` as one shell word: unchanged when it holds only safe characters, else single-quoted.
+    static func shellQuoted(_ path: String) -> String {
+        let safe = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._-+@%:,")
+        if !path.isEmpty, path.allSatisfy(safe.contains) { return path }
+        return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     private static func unexpected(_ argument: String) -> Request {
         .invalid("Unexpected argument \(argument). Run --help for usage.")
     }

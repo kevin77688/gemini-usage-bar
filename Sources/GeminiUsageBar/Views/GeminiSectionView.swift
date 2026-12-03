@@ -81,6 +81,10 @@ struct GeminiSectionView: View {
 
     private func errorLine(for error: UsageError) -> some View {
         let message = GeminiErrorText.message(for: error, source: settings.credentialSource, accountIndex: settings.accountIndex)
+        if case .permissionDenied = error {
+            // macOS privacy protection (Full Disk Access): retrying can't help until it's switched on.
+            return ErrorLine(message: message, buttonTitle: "Open Privacy Settings…", action: actions.openPrivacySettings)
+        }
         guard error.isAuthProblem else {
             return ErrorLine(message: message)
         }

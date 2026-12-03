@@ -95,6 +95,8 @@ final class UsageStore: ObservableObject {
     private var webRecoveryBlockedUntil: Date?
 
     private var profilesTask: Task<[BrowserProfile], Never>?
+    /// Bumped per scan: an older scan finishing late never overwrites a newer one.
+    private var profilesScanGeneration = 0
     /// Profile picked via `useBrowserProfile`, used if a rescan does not list it (yet).
     private var chosenProfile: BrowserProfile?
 
@@ -208,14 +210,30 @@ final class UsageStore: ObservableObject {
         startGeminiRefresh(rerunIfBusy: true)
     }
 
-    /// Re-scans installed browsers (no Keychain prompts).
+    /// Re-scans installed browsers (no Keychain prompts, off the main thread). Cheap enough to run
+    /// whenever the popover opens, which is how a Full Disk Access grant made in System Settings
+    /// shows up without restarting the app. Only the latest scan is published, and only a changed
+    /// list; one whose Full Disk Access flags changed re-runs a refresh that failed on them.
     func reloadBrowserProfiles() {
+        profilesScanGeneration &+= 1
+        let generation = profilesScanGeneration
         profilesTask = Task { [weak self] () -> [BrowserProfile] in
             let profiles = await Task.detached(priority: .utility) {
                 BrowserCookieImporter().availableProfiles()
             }.value
-            self?.browserProfiles = profiles
+            self?.browserProfilesScanned(profiles, generation: generation)
             return profiles
+        }
+    }
+
+    private func browserProfilesScanned(_ profiles: [BrowserProfile], generation: Int) {
+        guard generation == profilesScanGeneration, profiles != browserProfiles else { return }
+        let protectedBefore = Set(browserProfiles.filter(\.needsFullDiskAccess).map(\.id))
+        let protectedNow = Set(profiles.filter(\.needsFullDiskAccess).map(\.id))
+        browserProfiles = profiles
+        // Full Disk Access was just granted (or revoked): a browser-cookie error about it is stale.
+        if protectedBefore != protectedNow, settings.credentialSource == .browser, case .permissionDenied? = geminiError {
+            startGeminiRefresh(rerunIfBusy: true)
         }
     }
 
@@ -511,15 +529,17 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    /// `BrowserProfile.lookup`: also resolves a saved Firefox default-profile placeholder once Full
+    /// Disk Access lists the real profiles instead.
     private func browserProfile(withID id: String) async -> BrowserProfile? {
-        if let match = browserProfiles.first(where: { $0.id == id }) {
+        if let match = BrowserProfile.lookup(id, in: browserProfiles) {
             return match
         }
         // At launch the first refresh can run before the profile scan has finished.
         if profilesTask == nil {
             reloadBrowserProfiles()
         }
-        if let scanned = await profilesTask?.value, let match = scanned.first(where: { $0.id == id }) {
+        if let scanned = await profilesTask?.value, let match = BrowserProfile.lookup(id, in: scanned) {
             return match
         }
         if let chosenProfile, chosenProfile.id == id {

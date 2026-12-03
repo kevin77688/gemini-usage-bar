@@ -8,6 +8,9 @@ struct AppActions {
     /// Opens the "Paste cookie" window.
     var openCookieEntry: () -> Void
     var openURL: (URL) -> Void
+    /// Opens System Settings → Privacy & Security → Full Disk Access, where the user switches
+    /// GeminiUsageBar on to read browser cookies macOS protects.
+    var openPrivacySettings: () -> Void
     var refreshNow: () -> Void
     var sendTestNotification: () -> Void
     /// Closes the popover (e.g. before opening a window).
@@ -18,6 +21,7 @@ struct AppActions {
         signInWithGoogle: {},
         openCookieEntry: {},
         openURL: { _ in },
+        openPrivacySettings: {},
         refreshNow: {},
         sendTestNotification: {},
         closePopover: {},
@@ -32,6 +36,8 @@ enum AppLinks {
     static let cloudStatus = URL(string: "https://status.cloud.google.com/")!
     static let aiStudioStatus = URL(string: "https://aistudio.google.com/status")!
     static let googleOneAI = URL(string: "https://one.google.com/ai")!
+    /// System Settings → Privacy & Security → Full Disk Access.
+    static let fullDiskAccessSettings = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")!
 
     static func usagePage(accountIndex: Int) -> URL {
         URL(string: "https://gemini.google.com/u/\(max(0, accountIndex))/usage")!

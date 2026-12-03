@@ -734,6 +734,43 @@ enum StoreChecks {
             t.expectEqual(masked("@example.com"), "(hidden)")
             t.expectEqual(masked(""), "(hidden)")
         }
+
+        t.suite("CLI: --list-browsers and the Full Disk Access hint") {
+            let lines = CommandLineRules.browserListLines
+            // What macOS 27 shows an app without Full Disk Access.
+            let protected = [
+                BrowserProfile(browser: .chrome, profileID: "Default", displayName: "Google Chrome — Default", needsFullDiskAccess: true),
+                BrowserProfile(browser: .firefox, profileID: BrowserProfile.firefoxDefaultProfileID, displayName: "Firefox — default profile", needsFullDiskAccess: true),
+                BrowserProfile(browser: .safari, profileID: "default", displayName: "Safari", needsFullDiskAccess: true),
+            ]
+            t.expectEqual(lines(protected, "firefox:./default"), [
+                "  chrome:Default     Google Chrome — Default  (needs Full Disk Access)",
+                "  firefox:./default  Firefox — default profile  (needs Full Disk Access)  ← selected",
+                "  safari:default     Safari  (needs Full Disk Access)",
+            ], "the note comes from the flag, for every browser")
+
+            // After the grant: real Firefox profiles; a saved placeholder marks the one it reads.
+            let granted = [
+                BrowserProfile(browser: .chrome, profileID: "Default", displayName: "Google Chrome — Work (Default)"),
+                BrowserProfile(browser: .firefox, profileID: "abcd1234.default-release", displayName: "Firefox — default-release"),
+                BrowserProfile(browser: .firefox, profileID: "efgh5678.dev-edition-default", displayName: "Firefox — dev-edition-default"),
+            ]
+            t.expectEqual(lines(granted, "firefox:./default"), [
+                "  chrome:Default                        Google Chrome — Work (Default)",
+                "  firefox:abcd1234.default-release      Firefox — default-release  ← selected",
+                "  firefox:efgh5678.dev-edition-default  Firefox — dev-edition-default",
+            ])
+            t.expectEqual(lines(granted, "chrome:Default").filter { $0.hasSuffix("← selected") }.count, 1)
+            t.expect(lines(granted, "chrome:Profile 9").allSatisfy { !$0.contains("selected") }, "an unknown selection marks nothing")
+            t.expect(lines(granted, nil).allSatisfy { !$0.contains("selected") })
+            t.expectEqual(lines([], "chrome:Default"), [])
+
+            let hint = CommandLineRules.fullDiskAccessDiagnoseHint(appPath: "/Applications/GeminiUsageBar.app")
+            t.expect(hint.contains("open -n --stdout /tmp/gub-diagnose.txt -a /Applications/GeminiUsageBar.app --args --diagnose gemini"), hint)
+            t.expect(hint.contains("app that launched this command (e.g. Terminal)") && hint.contains("Full Disk Access"), hint)
+            let spaced = CommandLineRules.fullDiskAccessDiagnoseHint(appPath: "/Users/someone/My Apps/Gemini's Bar.app")
+            t.expect(spaced.contains(#"-a '/Users/someone/My Apps/Gemini'\''s Bar.app' --args"#), "path quoted as one shell word: \(spaced)")
+        }
     }
 }
 
