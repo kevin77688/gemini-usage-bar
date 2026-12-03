@@ -12,7 +12,7 @@
 
 APP_NAME := GeminiUsageBar
 APP := dist/$(APP_NAME).app
-PREVIEW_STATES := data setup error incident
+PREVIEW_STATES := data setup error incident permission
 
 .PHONY: all build app universal run install dmg check preview icon clean
 

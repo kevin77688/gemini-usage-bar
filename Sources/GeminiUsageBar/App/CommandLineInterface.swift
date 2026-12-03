@@ -6,7 +6,7 @@ import SwiftUI
 
 // CONTRACT (owned by the "app-shell" agent): implement. See docs/DESIGN.md §4.5.
 //   --help
-//   --render-preview <out.png> [--dark] [--state data|setup|error|incident]
+//   --render-preview <out.png> [--dark] [--state data|setup|error|incident|permission]
 //   --diagnose [gemini|antigravity|status|all]   (redacted output; never prints cookies)
 //   --list-browsers
 
@@ -55,7 +55,7 @@ enum CommandLineInterface {
       GeminiUsageBar --help                  Show this help.
       GeminiUsageBar --version               Print the version.
 
-      GeminiUsageBar --render-preview <out.png> [--dark] [--state data|setup|error|incident]
+      GeminiUsageBar --render-preview <out.png> [--dark] [--state data|setup|error|incident|permission]
           Render the popover with sample data (no network, no credentials) to a PNG at 2x.
 
       GeminiUsageBar --render-icons <out.png> [--dark]
@@ -69,7 +69,13 @@ enum CommandLineInterface {
 
       GeminiUsageBar --list-browsers
           List browser profiles that have a cookie store (does not touch the Keychain).
-          Profiles macOS keeps from the app until it has Full Disk Access are marked so.
+          Profiles that need Full Disk Access are marked “(needs Full Disk Access)”.
+
+    --diagnose and --list-browsers have the privacy permissions (Full Disk Access) of the app that
+    runs them: from a terminal, that terminal app's. For GeminiUsageBar's own, open it through
+    LaunchServices and read the output file, e.g.
+      open -W -n --stdout "$TMPDIR/gub.txt" -a /Applications/GeminiUsageBar.app --args --list-browsers
+      cat "$TMPDIR/gub.txt"
 
     Exit status: 0 on success, 1 when a check failed, 2 on invalid arguments.
     """
@@ -278,6 +284,9 @@ enum CommandLineInterface {
         for line in CommandLineRules.browserListLines(profiles, selectedID: selected) {
             print(line)
         }
+        for line in CommandLineRules.browserListFootnote(appPath: appBundlePath, launchedByLaunchServices: launchedByLaunchServices) {
+            print(line)
+        }
         return ExitCode.success
     }
 
@@ -285,6 +294,12 @@ enum CommandLineInterface {
     static var appBundlePath: String {
         let bundle = Bundle.main.bundleURL
         return bundle.pathExtension == "app" ? bundle.path : "/Applications/GeminiUsageBar.app"
+    }
+
+    /// Started by launchd, as `open` (LaunchServices) does, rather than from a shell: the run then
+    /// has GeminiUsageBar's own privacy permissions instead of a terminal app's.
+    static var launchedByLaunchServices: Bool {
+        getppid() == 1
     }
 
     // MARK: - --diagnose
@@ -484,7 +499,8 @@ private struct Diagnostics {
         case .browser:
             let importer = BrowserCookieImporter()
             let profiles = importer.availableProfiles()
-            // `lookup` also resolves a saved Firefox default-profile placeholder.
+            // `lookup` also resolves a saved Firefox default-profile placeholder, and a saved
+            // profile that privacy protection hides (its read then explains the protection).
             guard let profileID = settings.browserProfileID, let profile = BrowserProfile.lookup(profileID, in: profiles) else {
                 line("Credentials", "browser cookies")
                 line("Result", "FAILED — browser profile \(settings.browserProfileID ?? "(none)") not found; run --list-browsers")
@@ -492,7 +508,7 @@ private struct Diagnostics {
             }
             line("Credentials", "browser cookies — \(profile.displayName)")
             if profile.needsFullDiskAccess {
-                line("", "(listed as needing Full Disk Access)")
+                line("", BrowserProfile.fullDiskAccessNote)
             }
             if profile.browser != .firefox && profile.browser != .safari {
                 let keychainName = profile.browser == .chrome ? "Chrome" : profile.browser.displayName
@@ -507,7 +523,11 @@ private struct Diagnostics {
             } catch {
                 line("Result", "FAILED — \(describe(error))")
                 if case .permissionDenied? = error as? UsageError {
-                    line("", CommandLineRules.fullDiskAccessDiagnoseHint(appPath: CommandLineInterface.appBundlePath))
+                    let hint = CommandLineRules.fullDiskAccessDiagnoseHint(
+                        appPath: CommandLineInterface.appBundlePath,
+                        launchedByLaunchServices: CommandLineInterface.launchedByLaunchServices
+                    )
+                    for text in hint { line("", text) }
                 }
                 return .failed
             }

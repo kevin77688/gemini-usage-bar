@@ -79,8 +79,21 @@ enum PreviewData {
         )
     }
 
+    /// What browser discovery lists on macOS 27 for an app without Full Disk Access.
+    static let protectedBrowserProfiles = [
+        BrowserProfile(browser: .chrome, profileID: "Default", displayName: "Google Chrome — Default", needsFullDiskAccess: true),
+        BrowserProfile(browser: .firefox, profileID: BrowserProfile.firefoxDefaultProfileID, displayName: "Firefox — default profile", needsFullDiskAccess: true),
+        BrowserProfile(browser: .safari, profileID: "default", displayName: "Safari", needsFullDiskAccess: true),
+    ]
+
+    /// The error a browser read gets without Full Disk Access (the importer's wording).
+    static let fullDiskAccessError = UsageError.permissionDenied(
+        "GeminiUsageBar can't read Firefox's profiles. Switch GeminiUsageBar on in System Settings → Privacy & Security → Full Disk Access. "
+            + "If it's already on (for example after updating the app), remove GeminiUsageBar from the list and add it again."
+    )
+
     enum State: String, CaseIterable {
-        case data, setup, error, incident
+        case data, setup, error, incident, permission
     }
 
     /// The UserDefaults suite behind a preview's settings. The settings themselves stay in memory
@@ -117,8 +130,16 @@ enum PreviewData {
             settings.credentialSource = .webLogin
             store.applyPreview(gemini: gemini, antigravity: antigravity, status: statusOK, lastRefresh: now.addingTimeInterval(-60))
         case .setup:
+            // Browsers as macOS 27 lists them before Full Disk Access is granted.
             settings.credentialSource = .none
-            store.applyPreview(gemini: nil, geminiError: .notConfigured, antigravity: antigravity, status: statusOK, lastRefresh: nil)
+            store.applyPreview(
+                gemini: nil,
+                geminiError: .notConfigured,
+                antigravity: antigravity,
+                status: statusOK,
+                lastRefresh: nil,
+                browserProfiles: protectedBrowserProfiles
+            )
         case .error:
             // What the app shows once Google stops accepting a pasted cookie: the last good numbers
             // stay under the error line. Antigravity points at a custom agy path that doesn't exist:
@@ -138,6 +159,19 @@ enum PreviewData {
         case .incident:
             settings.credentialSource = .browser
             store.applyPreview(gemini: gemini, antigravity: antigravity, status: statusIncident, lastRefresh: now)
+        case .permission:
+            // Firefox cookies chosen, but macOS 27 keeps Firefox's data from the app until it has
+            // Full Disk Access (or after an update, until it is re-granted).
+            settings.credentialSource = .browser
+            settings.browserProfileID = "firefox:abcd1234.default-release"
+            store.applyPreview(
+                gemini: nil,
+                geminiError: fullDiskAccessError,
+                antigravity: antigravity,
+                status: statusOK,
+                lastRefresh: nil,
+                browserProfiles: protectedBrowserProfiles
+            )
         }
         return (store, settings, web)
     }

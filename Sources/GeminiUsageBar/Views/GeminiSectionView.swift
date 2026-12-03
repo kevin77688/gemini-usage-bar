@@ -82,8 +82,12 @@ struct GeminiSectionView: View {
     private func errorLine(for error: UsageError) -> some View {
         let message = GeminiErrorText.message(for: error, source: settings.credentialSource, accountIndex: settings.accountIndex)
         if case .permissionDenied = error {
-            // macOS privacy protection (Full Disk Access): retrying can't help until it's switched on.
-            return ErrorLine(message: message, buttonTitle: "Open Privacy Settings…", action: actions.openPrivacySettings)
+            // macOS privacy protection (Full Disk Access): retrying can't help until it's switched
+            // on. The short form, with the button under it; the menu bar tooltip has the full advice.
+            let short = settings.credentialSource == .browser
+                ? BrowserAccessText.popoverMessage(browserProfileID: settings.browserProfileID)
+                : message
+            return ErrorLine(message: short, buttonTitle: "Open Privacy Settings…", action: actions.openPrivacySettings, buttonBelow: true)
         }
         guard error.isAuthProblem else {
             return ErrorLine(message: message)

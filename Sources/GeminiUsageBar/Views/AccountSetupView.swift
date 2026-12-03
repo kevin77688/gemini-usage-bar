@@ -43,10 +43,18 @@ struct AccountSetupView: View {
                 .buttonStyle(PillButtonStyle(fullWidth: true))
             }
 
-            Text(BrowserAccessText.setupNote(fullDiskAccessNeeded: needsFullDiskAccess))
-                .font(.system(size: 10))
-                .foregroundStyle(Color.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(BrowserAccessText.setupNote(fullDiskAccessNeeded: needsFullDiskAccess))
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                if needsFullDiskAccess {
+                    Button("Open Privacy Settings…", action: actions.openPrivacySettings)
+                        .font(.system(size: 10))
+                        .buttonStyle(LinkButtonStyle())
+                        .help(BrowserAccessText.buttonHelp)
+                }
+            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -63,24 +71,46 @@ struct AccountSetupView: View {
         }
     }
 
-    /// A listed browser profile can only be read with Full Disk Access. Picking one that can't be
-    /// read yet ends in the popover's error line, which offers "Open Privacy Settings…".
+    /// Privacy protection hides a listed browser's profiles (`StoreRules.setupCardMentionsFullDiskAccess`;
+    /// Safari's permanent flag alone doesn't count). Picking one that can't be read yet ends in the
+    /// popover's error line, which offers "Open Privacy Settings…" too.
     private var needsFullDiskAccess: Bool {
-        store.browserProfiles.contains(where: \.needsFullDiskAccess)
+        StoreRules.setupCardMentionsFullDiskAccess(listed: store.browserProfiles)
     }
 }
 
-/// What the setup card and Settings say about the permissions browser cookies need.
+/// What the setup card, Settings and the popover say about the permissions browser cookies need.
+/// One wording for the pane everywhere: System Settings → Privacy & Security → Full Disk Access.
 enum BrowserAccessText {
+    static let pane = "System Settings → Privacy & Security → Full Disk Access"
+
     static let settingsDetail = "Re-read on every refresh. Chrome-based browsers ask for Keychain access once. "
-        + "A browser marked “needs Full Disk Access” (Safari, and on macOS 27 every browser: macOS protects their data) "
-        + "can only be read once GeminiUsageBar is switched on in System Settings → Privacy & Security → Full Disk Access."
+        + "Browsers marked “needs Full Disk Access” (Safari, and every browser on macOS 27) can only be read after you "
+        + "switch GeminiUsageBar on in \(pane). After an update, remove it there and add it again."
+
+    /// Tooltip of the "Open Privacy Settings…" buttons.
+    static let buttonHelp = "Opens \(pane): switch GeminiUsageBar on there (after an update, remove it and add it again). "
+        + "If macOS asks to quit and reopen GeminiUsageBar, let it."
 
     static func setupNote(fullDiskAccessNeeded: Bool) -> String {
         fullDiskAccessNeeded
-            ? "Chrome-based browsers ask for Keychain access once; browsers marked “needs Full Disk Access” need GeminiUsageBar "
-                + "switched on under Privacy & Security → Full Disk Access. Cookies are only sent to Google."
+            ? "Chrome-based browsers ask for Keychain access once. Browsers marked “needs Full Disk Access” can be read "
+                + "after you switch GeminiUsageBar on in \(pane). Cookies are only sent to Google."
             : "Chrome-based browsers ask for Keychain access once. Cookies are only sent to Google."
+    }
+
+    /// The popover's error line for a browser read that macOS privacy protection blocked: short,
+    /// with the re-grant step (the most common cause after an update) but without the pane's
+    /// path, which its "Open Privacy Settings…" button opens. The full advice is in the menu bar
+    /// tooltip and `--diagnose`.
+    /// - Parameter browserProfileID: the saved profile id ("firefox:…"), naming the browser.
+    static func popoverMessage(browserProfileID: String?) -> String {
+        let browser = browserProfileID
+            .flatMap { $0.split(separator: ":", maxSplits: 1).first }
+            .flatMap { BrowserKind(rawValue: String($0)) }
+        let subject = browser.map { "\($0.displayName)'s cookies" } ?? "the browser's cookies"
+        return "Can't read \(subject): GeminiUsageBar needs Full Disk Access. "
+            + "If it's already on (for example after an update), remove the app from that list and add it again."
     }
 }
 

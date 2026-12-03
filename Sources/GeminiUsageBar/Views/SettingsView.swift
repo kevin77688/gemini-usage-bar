@@ -93,16 +93,23 @@ struct SettingsView: View {
         isChoosingBrowser ? .browser : settings.credentialSource
     }
 
-    /// `BrowserProfile.lookup`, so a saved Firefox default-profile placeholder still shows once
-    /// Full Disk Access lists the real profiles instead.
+    /// `BrowserProfile.availableSelection`: a saved Firefox default-profile placeholder still shows
+    /// once Full Disk Access lists the real profiles instead, and so does a saved profile privacy
+    /// protection hides (flagged); a placeholder with no Firefox listed any more doesn't.
     private var currentBrowserProfile: BrowserProfile? {
         guard let id = settings.browserProfileID else { return nil }
-        return BrowserProfile.lookup(id, in: store.browserProfiles)
+        return BrowserProfile.availableSelection(id, in: store.browserProfiles)
     }
 
-    /// The selected profile, or (while choosing) any listed one, needs Full Disk Access.
+    /// `StoreRules.offersFullDiskAccessSettings`: not just because Safari is installed.
     private var showsPrivacySettingsButton: Bool {
-        currentBrowserProfile?.needsFullDiskAccess == true || store.browserProfiles.contains(where: \.needsFullDiskAccess)
+        StoreRules.offersFullDiskAccessSettings(
+            selected: currentBrowserProfile,
+            choosingProfile: isChoosingBrowser,
+            listed: store.browserProfiles,
+            usesBrowserCookies: settings.credentialSource == .browser,
+            geminiError: store.geminiError
+        )
     }
 
     private var connectionSummary: String {
@@ -176,7 +183,7 @@ struct SettingsView: View {
                 if showsPrivacySettingsButton {
                     Button("Open Privacy Settings…", action: actions.openPrivacySettings)
                         .buttonStyle(PillButtonStyle())
-                        .help("System Settings → Privacy & Security → Full Disk Access: switch GeminiUsageBar on")
+                        .help(BrowserAccessText.buttonHelp)
                 }
             }
         case .manual:

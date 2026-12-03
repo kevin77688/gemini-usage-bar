@@ -126,11 +126,20 @@ public enum CommandLineRules {
 
     /// `--list-browsers` rows: id, display name, "(needs Full Disk Access)" for flagged profiles
     /// and "← selected" for the saved choice (`BrowserProfile.listedID`, so a saved Firefox
-    /// default-profile placeholder marks the profile it reads).
+    /// default-profile placeholder marks the profile it reads). A saved profile that privacy
+    /// protection hides (`BrowserProfile.lookup` resolves it, flagged, but no row lists it) gets
+    /// a row of its own after its browser's rows, so the output still shows what is selected.
     public static func browserListLines(_ profiles: [BrowserProfile], selectedID: String?) -> [String] {
-        let width = (profiles.map(\.id.count).max() ?? 0) + 2
-        let selectedRow = selectedID.flatMap { BrowserProfile.listedID(forSelection: $0, in: profiles) }
-        return profiles.map { profile in
+        var rows = profiles
+        var selectedRow = selectedID.flatMap { BrowserProfile.listedID(forSelection: $0, in: profiles) }
+        if selectedRow == nil, let selectedID,
+           let hidden = BrowserProfile.lookup(selectedID, in: profiles), hidden.needsFullDiskAccess,
+           let last = rows.lastIndex(where: { $0.browser == hidden.browser }) {
+            rows.insert(hidden, at: last + 1)
+            selectedRow = hidden.id
+        }
+        let width = (rows.map(\.id.count).max() ?? 0) + 2
+        return rows.map { profile in
             var line = "  " + profile.id.padding(toLength: width, withPad: " ", startingAt: 0) + profile.displayName
             if profile.needsFullDiskAccess { line += "  " + BrowserProfile.fullDiskAccessNote }
             if profile.id == selectedRow { line += "  ← selected" }
@@ -138,13 +147,49 @@ public enum CommandLineRules {
         }
     }
 
-    /// The extra `--diagnose` line for browser cookies that failed with `permissionDenied`. macOS
-    /// attributes file access to the app responsible for the process: run from a terminal, the
-    /// command has that terminal's permissions, not GeminiUsageBar's.
-    /// - Parameter appPath: the GeminiUsageBar.app to launch through LaunchServices.
-    public static func fullDiskAccessDiagnoseHint(appPath: String) -> String {
-        "macOS checks the permissions of the app that launched this command (e.g. Terminal): give that app Full Disk Access, "
-            + "or run `open -n --stdout /tmp/gub-diagnose.txt -a \(shellQuoted(appPath)) --args --diagnose gemini` and read that file."
+    // MARK: - Whose permissions a command has
+
+    // macOS attributes file access to the app responsible for a process. Run from a terminal, the
+    // CLI has that terminal app's privacy permissions (Full Disk Access), not GeminiUsageBar's;
+    // opened through LaunchServices (`open -a`, whose child launchd starts), it has the app's own.
+
+    /// A command that runs GeminiUsageBar with `arguments` through LaunchServices, so with the
+    /// app's own permissions, and prints its output: `open -W` waits for the run to end, and the
+    /// output goes to a file in the user's private temporary folder (`$TMPDIR`, mode 0700).
+    /// - Parameters:
+    ///   - appPath: the GeminiUsageBar.app to open.
+    ///   - outputName: the output file's name inside `$TMPDIR`.
+    public static func launchServicesCommand(appPath: String, arguments: String, outputName: String) -> String {
+        let output = "\"$TMPDIR/\(outputName)\""
+        return "open -W -n --stdout \(output) -a \(shellQuoted(appPath)) --args \(arguments) && cat \(output)"
+    }
+
+    /// Extra `--diagnose` lines for browser cookies that failed with `permissionDenied`.
+    /// - Parameters:
+    ///   - appPath: the GeminiUsageBar.app to suggest in the `open` command.
+    ///   - launchedByLaunchServices: this run already had the app's own permissions (its parent
+    ///     is launchd, as after `open`), so the error's advice is about the app itself.
+    public static func fullDiskAccessDiagnoseHint(appPath: String, launchedByLaunchServices: Bool) -> [String] {
+        if launchedByLaunchServices {
+            return ["(This run had GeminiUsageBar's own permissions: the advice above is about the app itself.)"]
+        }
+        return [
+            "Run from a terminal, this command has that terminal app's permissions, not GeminiUsageBar's.",
+            "To check with the app's own permissions, run:",
+            "  " + launchServicesCommand(appPath: appPath, arguments: "--diagnose gemini", outputName: "gub-diagnose.txt"),
+        ]
+    }
+
+    /// Lines printed after the `--list-browsers` rows when run from a terminal, whose permissions
+    /// decide what the marks say (none when the run already had the app's own permissions).
+    public static func browserListFootnote(appPath: String, launchedByLaunchServices: Bool) -> [String] {
+        guard !launchedByLaunchServices else { return [] }
+        return [
+            "",
+            "Run from a terminal, the marks show what that terminal app may read, not GeminiUsageBar.",
+            "For the app's own view, run:",
+            "  " + launchServicesCommand(appPath: appPath, arguments: "--list-browsers", outputName: "gub-browsers.txt"),
+        ]
     }
 
     /// `path` as one shell word: unchanged when it holds only safe characters, else single-quoted.

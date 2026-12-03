@@ -211,9 +211,11 @@ final class UsageStore: ObservableObject {
     }
 
     /// Re-scans installed browsers (no Keychain prompts, off the main thread). Cheap enough to run
-    /// whenever the popover opens, which is how a Full Disk Access grant made in System Settings
-    /// shows up without restarting the app. Only the latest scan is published, and only a changed
-    /// list; one whose Full Disk Access flags changed re-runs a refresh that failed on them.
+    /// when the popover opens (`StoreRules.rescansBrowsersOnPopoverOpen`), which is how a Full
+    /// Disk Access grant that reaches the running app shows up. macOS may instead ask to quit and
+    /// reopen the app, and the scan at launch picks the grant up then. Only the latest scan is
+    /// published, and only a changed list; one whose Full Disk Access flags changed re-runs a
+    /// refresh that failed on them (`StoreRules.profileScanFinished`).
     func reloadBrowserProfiles() {
         profilesScanGeneration &+= 1
         let generation = profilesScanGeneration
@@ -227,13 +229,25 @@ final class UsageStore: ObservableObject {
     }
 
     private func browserProfilesScanned(_ profiles: [BrowserProfile], generation: Int) {
-        guard generation == profilesScanGeneration, profiles != browserProfiles else { return }
-        let protectedBefore = Set(browserProfiles.filter(\.needsFullDiskAccess).map(\.id))
-        let protectedNow = Set(profiles.filter(\.needsFullDiskAccess).map(\.id))
+        let outcome = StoreRules.profileScanFinished(
+            isLatestScan: generation == profilesScanGeneration,
+            previous: browserProfiles,
+            scanned: profiles,
+            usesBrowserCookies: settings.credentialSource == .browser,
+            geminiError: geminiError
+        )
+        guard outcome.publishes else { return }
         browserProfiles = profiles
-        // Full Disk Access was just granted (or revoked): a browser-cookie error about it is stale.
-        if protectedBefore != protectedNow, settings.credentialSource == .browser, case .permissionDenied? = geminiError {
+        if outcome.rerunsRefresh {
             startGeminiRefresh(rerunIfBusy: true)
+        }
+    }
+
+    /// The popover is about to open: re-scan browsers if it can show them (see
+    /// `reloadBrowserProfiles`).
+    func popoverWillOpen() {
+        if StoreRules.rescansBrowsersOnPopoverOpen(usesBrowserCookies: settings.credentialSource == .browser, showsSetupCard: needsSetup) {
+            reloadBrowserProfiles()
         }
     }
 
@@ -291,8 +305,10 @@ final class UsageStore: ObservableObject {
         antigravity: AntigravityUsage?,
         antigravityError: UsageError? = nil,
         status: StatusSnapshot?,
-        lastRefresh: Date?
+        lastRefresh: Date?,
+        browserProfiles: [BrowserProfile] = []
     ) {
+        self.browserProfiles = browserProfiles
         self.gemini = gemini
         self.geminiError = geminiError
         self.antigravity = antigravity
@@ -530,7 +546,8 @@ final class UsageStore: ObservableObject {
     }
 
     /// `BrowserProfile.lookup`: also resolves a saved Firefox default-profile placeholder once Full
-    /// Disk Access lists the real profiles instead.
+    /// Disk Access lists the real profiles instead, and a saved profile that privacy protection
+    /// hides (flagged), whose read then fails with Full Disk Access advice, not "not configured".
     private func browserProfile(withID id: String) async -> BrowserProfile? {
         if let match = BrowserProfile.lookup(id, in: browserProfiles) {
             return match

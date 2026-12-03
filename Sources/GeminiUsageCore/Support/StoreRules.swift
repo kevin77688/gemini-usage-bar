@@ -323,6 +323,74 @@ public enum StoreRules {
     public static func showsAntigravitySection(enabled: Bool, agyAvailable: Bool, hasCustomPath: Bool, unusableReason: String?) -> Bool {
         enabled && (agyAvailable || hasCustomPath || unusableReason != nil)
     }
+
+    // MARK: - Browser profiles and Full Disk Access
+
+    /// What the store does with a finished browser profile scan (`UsageStore.reloadBrowserProfiles`).
+    public struct ProfileScanOutcome: Equatable, Sendable {
+        /// Replace the published profile list.
+        public var publishes: Bool
+        /// Run the Gemini refresh again.
+        public var rerunsRefresh: Bool
+
+        public init(publishes: Bool, rerunsRefresh: Bool) {
+            self.publishes = publishes
+            self.rerunsRefresh = rerunsRefresh
+        }
+    }
+
+    /// Only the latest scan is published (an older one finishing late is dropped), and only a list
+    /// that changed. When a profile the previous list flagged as needing Full Disk Access is no
+    /// longer flagged (a grant made in System Settings reached the app) while browser cookies are
+    /// in use and the last refresh failed for lack of that access, the refresh runs again: its
+    /// error is stale. Nothing else re-reads browser cookies, which for Chromium browsers means a
+    /// Keychain read; access taken away shows in the next regular refresh.
+    public static func profileScanFinished(
+        isLatestScan: Bool,
+        previous: [BrowserProfile],
+        scanned: [BrowserProfile],
+        usesBrowserCookies: Bool,
+        geminiError: UsageError?
+    ) -> ProfileScanOutcome {
+        guard isLatestScan, scanned != previous else { return ProfileScanOutcome(publishes: false, rerunsRefresh: false) }
+        func flagged(_ profiles: [BrowserProfile]) -> Set<String> {
+            Set(profiles.filter(\.needsFullDiskAccess).map(\.id))
+        }
+        var failedForAccess = false
+        if case .permissionDenied? = geminiError { failedForAccess = true }
+        let accessLifted = !flagged(previous).subtracting(flagged(scanned)).isEmpty
+        return ProfileScanOutcome(publishes: true, rerunsRefresh: usesBrowserCookies && failedForAccess && accessLifted)
+    }
+
+    /// Opening the popover re-scans browser profiles only while the popover can show them or an
+    /// error about them: browser cookies in use, or the setup card up. Every scan makes macOS log
+    /// a denied access to each browser folder it protects, so it isn't done for everyone.
+    public static func rescansBrowsersOnPopoverOpen(usesBrowserCookies: Bool, showsSetupCard: Bool) -> Bool {
+        usesBrowserCookies || showsSetupCard
+    }
+
+    /// Settings → Account offers the Full Disk Access pane ("Open Privacy Settings…") while the
+    /// selected browser profile needs that access, while the last read failed for lack of it, or
+    /// while a profile is to be chosen (none selected yet, or the user is picking one) and a
+    /// listed one needs it. Not merely because Safari, which always needs it, is installed.
+    public static func offersFullDiskAccessSettings(
+        selected: BrowserProfile?,
+        choosingProfile: Bool,
+        listed: [BrowserProfile],
+        usesBrowserCookies: Bool,
+        geminiError: UsageError?
+    ) -> Bool {
+        if selected?.needsFullDiskAccess == true { return true }
+        if usesBrowserCookies, case .permissionDenied? = geminiError { return true }
+        return (choosingProfile || selected == nil) && listed.contains(where: \.needsFullDiskAccess)
+    }
+
+    /// The setup card mentions Full Disk Access (and offers its pane) while privacy protection
+    /// hides a listed browser's profiles. Safari's flag alone doesn't count: Safari always needs
+    /// that access, and its menu item says so.
+    public static func setupCardMentionsFullDiskAccess(listed: [BrowserProfile]) -> Bool {
+        listed.contains { $0.needsFullDiskAccess && $0.browser != .safari }
+    }
 }
 
 extension UsageWindow {

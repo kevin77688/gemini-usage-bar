@@ -255,27 +255,46 @@ extension View {
 
 // MARK: - Small shared pieces
 
-/// Orange error line with an optional action button (e.g. "Sign in again").
+/// Orange error line with an optional action button (e.g. "Sign in again"): beside the message,
+/// or under it (`buttonBelow`) for a longer message with a wide button, which would otherwise
+/// squeeze the message into a narrow column.
 struct ErrorLine: View {
     let message: String
     var buttonTitle: String? = nil
     var action: (() -> Void)? = nil
+    var buttonBelow = false
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.caption)
-            Text(message)
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if let buttonTitle, let action {
-                Button(buttonTitle, action: action)
-                    .buttonStyle(PillButtonStyle())
-                    .fixedSize()
+            if buttonBelow {
+                VStack(alignment: .leading, spacing: 6) {
+                    messageText
+                    button
+                }
+            } else {
+                messageText
+                button
             }
         }
         .foregroundStyle(Color.orange)
+    }
+
+    private var messageText: some View {
+        Text(message)
+            .font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var button: some View {
+        if let buttonTitle, let action {
+            Button(buttonTitle, action: action)
+                .buttonStyle(PillButtonStyle())
+                .fixedSize()
+        }
     }
 }
 
