@@ -67,8 +67,10 @@ Refresh Now, Open Gemini Usage Page, Quit. `make preview` renders the popover in
   switching accounts doesn't trigger false "limit reset" alerts, and coming back to an account
   doesn't repeat its alerts. A new sign-in, a pasted or removed cookie, or Sign Out starts that
   memory over.
-- **Menu bar options** — show the 5-hour, weekly, highest or Antigravity number; icon + %, % only or
-  icon only; colour-coded or monochrome.
+- **Menu bar options** — show the 5-hour, weekly or highest number, from the Gemini app or from
+  Antigravity (Settings → Menu bar → *Shows* and *From*; Antigravity uses the busier of its model
+  groups, so *5-hour* + *Antigravity* tracks agy's 5-hour limit); icon + %, % only or icon only;
+  colour-coded or monochrome.
 - **Global shortcut** ⌥⌘G toggles the popover (Carbon hot key — no Accessibility permission).
 - **Open at Login**, light / dark / system appearance, configurable refresh interval (1–30 min).
 - **Multiple Google accounts** — pick the signed-in account index (`/u/0/`, `/u/1/`, …); the

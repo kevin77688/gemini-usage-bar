@@ -299,12 +299,31 @@ struct SettingsView: View {
 
     // MARK: Menu bar
 
+    /// What the "From" choice means right now (nil when it needs no explanation).
+    private var menuBarSourceHint: String? {
+        switch settings.menuBarSource {
+        case .antigravity:
+            return settings.antigravityEnabled
+                ? "Highest of Antigravity's model groups"
+                : "Antigravity is off under Sources"
+        case .geminiApp:
+            return settings.geminiAppEnabled ? nil : "Gemini app is off: Antigravity's number"
+        }
+    }
+
     private var menuBarSection: some View {
         SettingsGroup(title: "Menu bar") {
-            SettingsStackedRow(title: "Shows") {
+            SettingsRow(title: "Shows") {
                 ChoicePills(
-                    selection: $settings.menuBarMetric,
-                    options: AppSettings.MenuBarMetric.allCases.map { ChoiceOption($0.title, $0) },
+                    selection: $settings.menuBarWindow,
+                    options: AppSettings.MenuBarWindow.allCases.map { ChoiceOption($0.title, $0) },
+                    minWidth: 44
+                )
+            }
+            SettingsRow(title: "From", subtitle: menuBarSourceHint) {
+                ChoicePills(
+                    selection: $settings.menuBarSource,
+                    options: AppSettings.MenuBarSource.allCases.map { ChoiceOption($0.title, $0) },
                     minWidth: 44
                 )
             }

@@ -40,19 +40,59 @@ public enum StoreRules {
 
     // MARK: - Menu bar
 
-    /// Which number the menu bar shows (the app's `AppSettings.MenuBarMetric`).
-    public enum MenuBarMetric: String, CaseIterable, Sendable {
-        case fiveHour, weekly, highest, antigravity
+    /// Where the menu bar number comes from (the app's `AppSettings.MenuBarSource`).
+    public enum MenuBarSource: String, CaseIterable, Sendable {
+        case geminiApp, antigravity
     }
 
-    /// The fraction the menu bar shows (nil = unknown). Gemini app numbers when that source is on
-    /// and has data, otherwise Antigravity's; windows that have reset don't count.
+    /// Which limit the menu bar number shows (the app's `AppSettings.MenuBarWindow`).
+    public enum MenuBarWindow: String, CaseIterable, Sendable {
+        case fiveHour, weekly, highest
+    }
+
+    /// The menu bar choice stored in settings.
+    public struct MenuBarChoice: Equatable, Sendable {
+        public var source: MenuBarSource
+        public var window: MenuBarWindow
+        /// True when the stored values were in the v1.0.0 format and must be written back.
+        public var migrated: Bool
+
+        public init(source: MenuBarSource, window: MenuBarWindow, migrated: Bool = false) {
+            self.source = source
+            self.window = window
+            self.migrated = migrated
+        }
+    }
+
+    /// Reads the stored menu bar choice. Up to v1.0.0 a single `menu_bar_metric` held 5-hour,
+    /// weekly, highest or "antigravity" (Antigravity's highest window); it now holds the window
+    /// only, next to a separate source. A stored "antigravity" becomes Antigravity + highest
+    /// (unless a source is stored too) and is reported as migrated, so the caller writes both
+    /// values back: otherwise a later window change would lose the Antigravity source.
+    public static func menuBarChoice(storedWindow: String?, storedSource: String?) -> MenuBarChoice {
+        let source = storedSource.flatMap(MenuBarSource.init(rawValue:))
+        if storedWindow == "antigravity" {
+            return MenuBarChoice(source: source ?? .antigravity, window: .highest, migrated: true)
+        }
+        return MenuBarChoice(
+            source: source ?? .geminiApp,
+            window: storedWindow.flatMap(MenuBarWindow.init(rawValue:)) ?? .highest
+        )
+    }
+
+    /// The fraction the menu bar shows (nil = unknown); windows that have reset don't count.
+    /// - `.geminiApp`: the Gemini app's chosen window while that source is on and has data,
+    ///   otherwise Antigravity's.
+    /// - `.antigravity`: Antigravity's only — the highest of its model groups' windows of the chosen
+    ///   kind (5-hour, weekly, or any for highest); nil while agy has no data, never the Gemini
+    ///   app's number.
     /// - Parameters:
     ///   - gemini: the Gemini app usage; nil when that source is off or has no data.
     ///   - antigravityWindows: every Antigravity window; empty when that source is off or agy is
     ///     unavailable.
     public static func menuBarFraction(
-        metric: MenuBarMetric,
+        source: MenuBarSource,
+        window: MenuBarWindow,
         gemini: GeminiAppUsage?,
         antigravityWindows: [UsageWindow],
         now: Date
@@ -64,18 +104,17 @@ public enum StoreRules {
         func highest(_ windows: [UsageWindow]) -> Double? {
             windows.compactMap(live).compactMap(\.usedFraction).max()
         }
-        switch metric {
-        case .fiveHour:
-            if let gemini { return live(gemini.fiveHour)?.usedFraction }
-            return highest(antigravityWindows.filter { $0.kind == .fiveHour })
-        case .weekly:
-            if let gemini { return live(gemini.weekly)?.usedFraction }
-            return highest(antigravityWindows.filter { $0.kind == .weekly })
-        case .highest:
-            if let gemini { return highest(gemini.windows) }
-            return highest(antigravityWindows)
-        case .antigravity:
-            return highest(antigravityWindows)
+        guard source == .geminiApp, let gemini else {
+            switch window {
+            case .fiveHour: return highest(antigravityWindows.filter { $0.kind == .fiveHour })
+            case .weekly: return highest(antigravityWindows.filter { $0.kind == .weekly })
+            case .highest: return highest(antigravityWindows)
+            }
+        }
+        switch window {
+        case .fiveHour: return live(gemini.fiveHour)?.usedFraction
+        case .weekly: return live(gemini.weekly)?.usedFraction
+        case .highest: return highest(gemini.windows)
         }
     }
 

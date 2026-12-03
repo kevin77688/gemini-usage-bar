@@ -276,14 +276,16 @@ final class UsageStore: ObservableObject {
 
     // MARK: Derived values
 
-    /// Fraction shown in the menu bar according to `settings.menuBarMetric` (nil = unknown).
+    /// Fraction shown in the menu bar according to `settings.menuBarSource` and
+    /// `settings.menuBarWindow` (nil = unknown).
     var menuBarFraction: Double? { menuBarFraction(at: Date()) }
 
     /// `menuBarFraction` at `now`: Gemini app numbers when that source is on and has data,
     /// otherwise Antigravity's (only while agy is found). Windows that have reset don't count.
     func menuBarFraction(at now: Date) -> Double? {
         StoreRules.menuBarFraction(
-            metric: settings.menuBarMetric.storeRule,
+            source: settings.menuBarSource.storeRule,
+            window: settings.menuBarWindow.storeRule,
             gemini: settings.geminiAppEnabled ? gemini : nil,
             antigravityWindows: settings.antigravityEnabled && antigravityAvailable ? (antigravity?.windows ?? []) : [],
             now: now

@@ -32,13 +32,12 @@ final class AppSettings: ObservableObject {
     }
 
     /// Which number the menu bar shows.
-    enum MenuBarMetric: String, CaseIterable, Identifiable {
+    /// Which limit the menu bar number shows.
+    enum MenuBarWindow: String, CaseIterable, Identifiable {
         case fiveHour
         case weekly
-        /// The higher of the Gemini app 5-hour and weekly windows.
+        /// The higher of the source's 5-hour and weekly windows.
         case highest
-        /// The highest Antigravity window.
-        case antigravity
 
         var id: String { rawValue }
 
@@ -47,17 +46,55 @@ final class AppSettings: ObservableObject {
             case .fiveHour: return "5-hour"
             case .weekly: return "Weekly"
             case .highest: return "Highest"
+            }
+        }
+
+        /// The same choice for `StoreRules.menuBarFraction`.
+        var storeRule: StoreRules.MenuBarWindow {
+            switch self {
+            case .fiveHour: return .fiveHour
+            case .weekly: return .weekly
+            case .highest: return .highest
+            }
+        }
+
+        init(_ rule: StoreRules.MenuBarWindow) {
+            switch rule {
+            case .fiveHour: self = .fiveHour
+            case .weekly: self = .weekly
+            case .highest: self = .highest
+            }
+        }
+    }
+
+    /// Where the menu bar number comes from.
+    enum MenuBarSource: String, CaseIterable, Identifiable {
+        /// The Gemini app's limits (Antigravity's while the Gemini app has no data).
+        case geminiApp
+        /// Antigravity's limits only: the highest of its model groups.
+        case antigravity
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .geminiApp: return "Gemini app"
             case .antigravity: return "Antigravity"
             }
         }
 
         /// The same choice for `StoreRules.menuBarFraction`.
-        var storeRule: StoreRules.MenuBarMetric {
+        var storeRule: StoreRules.MenuBarSource {
             switch self {
-            case .fiveHour: return .fiveHour
-            case .weekly: return .weekly
-            case .highest: return .highest
+            case .geminiApp: return .geminiApp
             case .antigravity: return .antigravity
+            }
+        }
+
+        init(_ rule: StoreRules.MenuBarSource) {
+            switch rule {
+            case .geminiApp: self = .geminiApp
+            case .antigravity: self = .antigravity
             }
         }
     }
@@ -96,7 +133,9 @@ final class AppSettings: ObservableObject {
         static let antigravityEnabled = "antigravity_enabled"
         static let antigravityPath = "antigravity_path"
         static let refreshIntervalMinutes = "refresh_interval_minutes"
+        /// The window (5-hour, weekly, highest); up to v1.0.0 also "antigravity" (see `menuBarChoice`).
         static let menuBarMetric = "menu_bar_metric"
+        static let menuBarSource = "menu_bar_source"
         static let menuBarStyle = "menu_bar_style"
         static let colorizeMenuBar = "colorize_menu_bar"
         static let usageNotificationsEnabled = "usage_notifications_enabled"
@@ -137,8 +176,11 @@ final class AppSettings: ObservableObject {
     @Published var refreshIntervalMinutes: Int {
         didSet { defaults.set(refreshIntervalMinutes, forKey: Keys.refreshIntervalMinutes) }
     }
-    @Published var menuBarMetric: MenuBarMetric {
-        didSet { defaults.set(menuBarMetric.rawValue, forKey: Keys.menuBarMetric) }
+    @Published var menuBarWindow: MenuBarWindow {
+        didSet { defaults.set(menuBarWindow.rawValue, forKey: Keys.menuBarMetric) }
+    }
+    @Published var menuBarSource: MenuBarSource {
+        didSet { defaults.set(menuBarSource.rawValue, forKey: Keys.menuBarSource) }
     }
     @Published var menuBarStyle: MenuBarStyle {
         didSet { defaults.set(menuBarStyle.rawValue, forKey: Keys.menuBarStyle) }
@@ -192,7 +234,17 @@ final class AppSettings: ObservableObject {
         antigravityPath = defaults.string(forKey: Keys.antigravityPath) ?? ""
         let interval = defaults.integer(forKey: Keys.refreshIntervalMinutes)
         refreshIntervalMinutes = Self.refreshIntervalOptions.contains(interval) ? interval : 5
-        menuBarMetric = MenuBarMetric(rawValue: defaults.string(forKey: Keys.menuBarMetric) ?? "") ?? .highest
+        let menuBar = StoreRules.menuBarChoice(
+            storedWindow: defaults.string(forKey: Keys.menuBarMetric),
+            storedSource: defaults.string(forKey: Keys.menuBarSource)
+        )
+        menuBarWindow = MenuBarWindow(menuBar.window)
+        menuBarSource = MenuBarSource(menuBar.source)
+        if menuBar.migrated {
+            // didSet doesn't run in init; write the v1.0.0 "antigravity" choice back as source + window.
+            defaults.set(menuBar.window.rawValue, forKey: Keys.menuBarMetric)
+            defaults.set(menuBar.source.rawValue, forKey: Keys.menuBarSource)
+        }
         menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: Keys.menuBarStyle) ?? "") ?? .iconAndPercent
         colorizeMenuBar = defaults.object(forKey: Keys.colorizeMenuBar) as? Bool ?? true
         usageNotificationsEnabled = defaults.object(forKey: Keys.usageNotificationsEnabled) as? Bool ?? true

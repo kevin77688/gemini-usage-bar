@@ -59,7 +59,8 @@ enum StoreChecks {
             for offset: TimeInterval in [-60, -1, 0, 1, 60, 120, 121, 3600] {
                 let shown = window(96, resetsAt: reset)
                 let at = reset.addingTimeInterval(offset)
-                let inMenuBar = StoreRules.menuBarFraction(metric: .weekly, gemini: gemini(fiveHour: nil, weekly: shown),
+                let inMenuBar = StoreRules.menuBarFraction(source: .geminiApp, window: .weekly,
+                                                           gemini: gemini(fiveHour: nil, weekly: shown),
                                                            antigravityWindows: [], now: at) != nil
                 // The tooltip says "weekly reset" and the rows grey the bar exactly when this is true.
                 t.expectEqual(inMenuBar, !shown.hasReset(now: at), "menu bar and hasReset agree at \(offset) s")
@@ -175,7 +176,12 @@ enum StoreChecks {
 
     static func menuBarFraction(_ t: CheckRunner) {
         t.suite("Store: menu bar fraction") {
-            let fraction = StoreRules.menuBarFraction
+            func fraction(
+                _ window: StoreRules.MenuBarWindow, _ gemini: GeminiAppUsage?, _ agy: [UsageWindow], _ at: Date,
+                from source: StoreRules.MenuBarSource = .geminiApp
+            ) -> Double? {
+                StoreRules.menuBarFraction(source: source, window: window, gemini: gemini, antigravityWindows: agy, now: at)
+            }
             let fiveHour = window(40, id: "gemini.fiveHour", kind: .fiveHour, resetsAt: now.addingTimeInterval(3600))
             let weekly = window(70)
             let usage = gemini(fiveHour: fiveHour, weekly: weekly)
@@ -187,7 +193,6 @@ enum StoreChecks {
             t.expectClose(fraction(.fiveHour, usage, agy, now), 0.4)
             t.expectClose(fraction(.weekly, usage, agy, now), 0.7)
             t.expectClose(fraction(.highest, usage, agy, now), 0.7)
-            t.expectClose(fraction(.antigravity, usage, agy, now), 0.85, "Antigravity's highest window that hasn't reset")
             t.expectClose(fraction(.highest, nil, agy, now), 0.85, "Gemini app off: Antigravity's numbers")
             t.expectClose(fraction(.fiveHour, nil, agy, now), 0.55, "Antigravity's 5-hour windows only")
             t.expectClose(fraction(.weekly, nil, agy, now), 0.85, "a weekly window that has reset doesn't count")
@@ -201,6 +206,46 @@ enum StoreChecks {
                           "Gemini app on with data but no windows: not Antigravity's number")
             let unknownUsage = gemini(fiveHour: window(nil, id: "gemini.fiveHour", kind: .fiveHour), weekly: nil)
             t.expectEqual(fraction(.fiveHour, unknownUsage, agy, now), nil, "a window without a number")
+
+            // From Antigravity: its numbers even while the Gemini app has data, the chosen kind only.
+            t.expectClose(fraction(.highest, usage, agy, now, from: .antigravity), 0.85,
+                          "Antigravity's highest window that hasn't reset (v1.0.0's \"Antigravity\")")
+            t.expectClose(fraction(.fiveHour, usage, agy, now, from: .antigravity), 0.55,
+                          "Antigravity 5-hour, not the Gemini app's 40% nor Antigravity's weekly 85%")
+            t.expectClose(fraction(.weekly, usage, agy, now, from: .antigravity), 0.85)
+            let agyClaudeFive = window(62, id: "antigravity.3p-5h", kind: .fiveHour, resetsAt: now.addingTimeInterval(900))
+            t.expectClose(fraction(.fiveHour, usage, agy + [agyClaudeFive], now, from: .antigravity), 0.62,
+                          "the busier of the model groups' 5-hour windows")
+            t.expectEqual(fraction(.fiveHour, usage, [], now, from: .antigravity), nil,
+                          "agy unavailable: unknown, never the Gemini app's number")
+            t.expectEqual(fraction(.fiveHour, usage, [agyWeekly], now, from: .antigravity), nil,
+                          "no 5-hour window from agy: not its weekly number")
+            let agyFiveReset = now.addingTimeInterval(1800 + 1)
+            t.expectEqual(fraction(.fiveHour, usage, agy, agyFiveReset, from: .antigravity), nil,
+                          "Antigravity's 5-hour window has reset: unknown until agy reports again")
+        }
+
+        t.suite("Store: stored menu bar choice") {
+            func choice(_ window: String?, _ source: String?) -> StoreRules.MenuBarChoice {
+                StoreRules.menuBarChoice(storedWindow: window, storedSource: source)
+            }
+            t.expectEqual(choice(nil, nil), StoreRules.MenuBarChoice(source: .geminiApp, window: .highest),
+                          "fresh install: Gemini app, highest")
+            t.expectEqual(choice("fiveHour", nil), StoreRules.MenuBarChoice(source: .geminiApp, window: .fiveHour),
+                          "v1.0.0 5-hour stays the Gemini app's 5-hour")
+            t.expectEqual(choice("weekly", nil), StoreRules.MenuBarChoice(source: .geminiApp, window: .weekly))
+            t.expectEqual(choice("highest", nil), StoreRules.MenuBarChoice(source: .geminiApp, window: .highest))
+            t.expectEqual(choice("antigravity", nil),
+                          StoreRules.MenuBarChoice(source: .antigravity, window: .highest, migrated: true),
+                          "v1.0.0 \"Antigravity\": its highest window, written back")
+            t.expectEqual(choice("antigravity", "geminiApp"),
+                          StoreRules.MenuBarChoice(source: .geminiApp, window: .highest, migrated: true),
+                          "a stored source wins; the window is still rewritten")
+            t.expectEqual(choice("fiveHour", "antigravity"), StoreRules.MenuBarChoice(source: .antigravity, window: .fiveHour),
+                          "Antigravity 5-hour")
+            t.expectEqual(choice("bogus", "bogus"), StoreRules.MenuBarChoice(source: .geminiApp, window: .highest),
+                          "unknown values: defaults, nothing to write back")
+            t.expectEqual(choice("", ""), StoreRules.MenuBarChoice(source: .geminiApp, window: .highest))
         }
     }
 

@@ -354,8 +354,14 @@ runs `AntigravityClient`; polls `GoogleStatusClient`; publishes state → `Statu
   shown.
 - Notifications are evaluated after each successful refresh (the Gemini app's through
   `NotificationManager.evaluateGemini`, §4.4).
-- `menuBarFraction` (`StoreRules.menuBarFraction`): per `settings.menuBarMetric`; `.highest` = max
-  of Gemini 5-hour/weekly, falling back to Antigravity windows when the Gemini app source is off.
+- `menuBarFraction` (`StoreRules.menuBarFraction`): per `settings.menuBarSource` (Gemini app /
+  Antigravity) and `settings.menuBarWindow` (5-hour / weekly / highest). From the Gemini app: that
+  window (`.highest` = max of its 5-hour and weekly), falling back to Antigravity's windows of the
+  same kind when the Gemini app source is off or has no data. From Antigravity: the highest of its
+  model groups' windows of that kind, nil while agy has no data (never the Gemini app's number).
+  Settings keep the window in `menu_bar_metric` and the source in `menu_bar_source`; v1.0.0's
+  `menu_bar_metric = antigravity` is read as Antigravity + highest and written back in the new form
+  (`StoreRules.menuBarChoice`).
 - Resets, one rule (`UsageWindow.hasReset`): from a window's reset time on, its old usage no
   longer counts anywhere. The menu bar drops it, the tooltip says "5-hour reset", and the popover
   rows grey the bar and say "Resetting…" for 2 min, then "Reset — waiting for new data"

@@ -126,7 +126,7 @@ final class StatusItemController: NSObject {
     /// True when the menu bar number comes from the Gemini app (the same choice as
     /// `UsageStore.menuBarFraction`) and its last refresh failed, so the number may be out of date.
     private var isShowingUnconfirmedGemini: Bool {
-        settings.geminiAppEnabled && settings.menuBarMetric != .antigravity
+        settings.geminiAppEnabled && settings.menuBarSource == .geminiApp
             && store.gemini != nil && store.geminiError != nil
     }
 
