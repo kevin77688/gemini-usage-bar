@@ -195,14 +195,20 @@ public struct BrowserProfile: Codable, Hashable, Sendable, Identifiable {
     /// The Firefox default-profile placeholder is only listed while Firefox's profiles are hidden;
     /// once Full Disk Access is granted the list shows the real profiles instead, and a saved
     /// placeholder selection resolves to "Firefox — default profile (<first Firefox profile>)",
-    /// which still reads the install's default profile. Any other `id` missing from `profiles`
-    /// gives nil.
+    /// which still reads the install's default profile. It resolves even when no Firefox is listed
+    /// at all: reading it then says what's wrong (`availableSelection` doesn't offer it).
+    ///
+    /// A saved profile that privacy protection hides (macOS 27 without Full Disk Access lists
+    /// only Chromium's "Default" and the Firefox placeholder, flagged) resolves to a flagged
+    /// "<Browser> — <profile>" while `profiles` flags a profile of the same browser, so reading it
+    /// fails with Full Disk Access advice (before any Keychain access) rather than as "not
+    /// configured". Any other `id` missing from `profiles` gives nil.
     public static func lookup(_ id: String, in profiles: [BrowserProfile]) -> BrowserProfile? {
         if let match = profiles.first(where: { $0.id == id }) {
             return match
         }
         let placeholder = BrowserProfile(browser: .firefox, profileID: firefoxDefaultProfileID, displayName: FirefoxCookieReader.defaultProfileLabel)
-        guard id == placeholder.id else { return nil }
+        guard id == placeholder.id else { return hiddenProfile(id, in: profiles) }
         guard let resolved = profiles.first(where: { $0.browser == .firefox }) else { return placeholder }
         let prefix = "\(BrowserKind.firefox.displayName) — "
         let name = resolved.displayName.hasPrefix(prefix) ? String(resolved.displayName.dropFirst(prefix.count)) : resolved.displayName
@@ -214,9 +220,42 @@ public struct BrowserProfile: Codable, Hashable, Sendable, Identifiable {
         )
     }
 
+    /// A saved `id` of a Chromium or Firefox profile that `profiles` can't list because privacy
+    /// protection hides that browser's profiles: some profile of the same browser is flagged.
+    /// nil for Safari (it has one profile, always listed), for unknown browsers and for profile
+    /// IDs the readers would refuse (traversal, empty).
+    static func hiddenProfile(_ id: String, in profiles: [BrowserProfile]) -> BrowserProfile? {
+        guard let colon = id.firstIndex(of: ":"),
+              let browser = BrowserKind(rawValue: String(id[..<colon])),
+              browser != .safari,
+              profiles.contains(where: { $0.browser == browser && $0.needsFullDiskAccess })
+        else { return nil }
+        let profileID = String(id[id.index(after: colon)...])
+        let name: String
+        if browser == .firefox {
+            guard FirefoxCookieReader.isWellFormedProfileID(profileID) else { return nil }
+            // "abcd1234.default-release" → "default-release", as discovery names unnamed folders.
+            name = FirefoxCookieReader.folderDisplayName((profileID as NSString).lastPathComponent)
+        } else {
+            guard ChromiumProfiles.isSafeDirectoryName(profileID) else { return nil }
+            name = profileID
+        }
+        return BrowserProfile(browser: browser, profileID: profileID, displayName: "\(browser.displayName) — \(name)", needsFullDiskAccess: true)
+    }
+
+    /// `lookup`, minus a saved Firefox placeholder while no Firefox profile is listed at all
+    /// (Firefox removed): what Settings shows as the current choice. The store reads through
+    /// `lookup`, whose error then says what's wrong.
+    public static func availableSelection(_ id: String, in profiles: [BrowserProfile]) -> BrowserProfile? {
+        guard let profile = lookup(id, in: profiles) else { return nil }
+        if profile.isFirefoxDefaultProfile, listedID(forSelection: id, in: profiles) == nil { return nil }
+        return profile
+    }
+
     /// The `id` of the row in `profiles` that the saved selection `id` reads (for menu checkmarks
     /// and "← selected"): its own row, or for a Firefox default-profile placeholder that is no
-    /// longer listed, the first Firefox profile. nil when no row matches.
+    /// longer listed, the first Firefox profile. nil when no row matches, including a profile
+    /// that protection hides (`lookup` still resolves that one).
     public static func listedID(forSelection id: String, in profiles: [BrowserProfile]) -> String? {
         if profiles.contains(where: { $0.id == id }) { return id }
         guard lookup(id, in: profiles)?.isFirefoxDefaultProfile == true else { return nil }

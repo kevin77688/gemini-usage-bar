@@ -9,9 +9,10 @@ import Foundation
 /// 4 httpOnly), unknown, domain/name/path/value offsets from the cookie start, 8 bytes end marker,
 /// expiry and creation (Float64, seconds since 2001-01-01), then NUL-terminated strings.
 enum SafariBinaryCookies {
-    static let permissionMessage =
-        "Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security to read Safari cookies. "
-            + CookieFileErrors.fullDiskAccessRegrantHint
+    /// The same advice as every other browser's (`CookieFileErrors.fullDiskAccessDenied`).
+    static var permissionDenied: UsageError {
+        CookieFileErrors.fullDiskAccessDenied(reading: "Safari's cookie file")
+    }
 
     private static let cookieHeaderSize = 56
     private static let pageMagic: [UInt8] = [0x00, 0x00, 0x01, 0x00]
@@ -47,7 +48,7 @@ enum SafariBinaryCookies {
         let descriptor = open(url.path, O_RDONLY | O_CLOEXEC)
         if descriptor < 0 {
             let code = errno
-            if code == EPERM || code == EACCES { throw UsageError.permissionDenied(permissionMessage) }
+            if code == EPERM || code == EACCES { throw permissionDenied }
             if code == ENOENT || code == ENOTDIR { return nil }
             throw UsageError.other("Couldn't open Safari's cookie file (error \(code)).")
         }
@@ -55,7 +56,7 @@ enum SafariBinaryCookies {
         do {
             return try handle.readToEnd() ?? Data()
         } catch {
-            if CookieFileErrors.isPermissionError(error) { throw UsageError.permissionDenied(permissionMessage) }
+            if CookieFileErrors.isPermissionError(error) { throw permissionDenied }
             throw UsageError.other("Couldn't read Safari's cookie file.")
         }
     }

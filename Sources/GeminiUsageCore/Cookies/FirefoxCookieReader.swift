@@ -21,7 +21,9 @@ enum FirefoxCookieReader {
 
     /// Profile ID of "the profile Firefox opens by default", listed while macOS privacy protection
     /// hides which profiles exist and resolved to `discover(home:).first` whenever cookies are read,
-    /// so a selection made before Full Disk Access keeps working once it is granted.
+    /// so a selection made before Full Disk Access keeps working once it is granted. Never resolved
+    /// while discovery is protected (`isProtected`): without `profiles.ini` the first folder found
+    /// may be another profile, so reading it fails with Full Disk Access advice instead.
     ///
     /// It can never name a real profile: real IDs are a folder name, a path relative to `Profiles/`
     /// taken from a standardized URL (never a "." component) or an absolute path. It is matched
@@ -184,6 +186,10 @@ enum FirefoxCookieReader {
         let name = BrowserKind.firefox.displayName
         guard isWellFormedProfileID(profileID) else {
             throw UsageError.other("Unknown Firefox profile “\(profileID)”.")
+        }
+        // Which profile Firefox opens by default is only known from profiles.ini: never guess it.
+        if profileID == defaultProfileAlias, isProtected(home: home) {
+            throw CookieFileErrors.fullDiskAccessDenied(reading: "\(name)'s profiles")
         }
         guard let directory = directory(forProfileID: profileID, home: home) else {
             if isProtected(home: home) {

@@ -107,12 +107,16 @@ enum CookieFileErrors {
     static let fullDiskAccessRegrantHint =
         "If it's already on (for example after updating the app), remove GeminiUsageBar from the list and add it again."
 
+    /// Where Full Disk Access is switched on, worded the same everywhere (errors, Settings, setup
+    /// card, CLI).
+    static let fullDiskAccessPane = "System Settings → Privacy & Security → Full Disk Access"
+
     /// macOS privacy protection (Full Disk Access) keeps `subject` ("Firefox's profiles") from
-    /// GeminiUsageBar. macOS 27 protects every browser's data folder this way, and only Full Disk
-    /// Access, which the user switches on in System Settings, lifts it.
+    /// GeminiUsageBar. macOS 27 protects every browser's data folder this way (Safari's on every
+    /// macOS), and only Full Disk Access, which the user switches on in System Settings, lifts it.
     static func fullDiskAccessDenied(reading subject: String) -> UsageError {
         .permissionDenied(
-            "GeminiUsageBar can't read \(subject). Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security. "
+            "GeminiUsageBar can't read \(subject). Switch GeminiUsageBar on in \(fullDiskAccessPane). "
                 + fullDiskAccessRegrantHint
         )
     }

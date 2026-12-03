@@ -592,7 +592,7 @@ enum CookieChecks {
                 t.expectThrows("unreadable Firefox database", {
                     _ = try importer.cookies(for: profiles[0], domainSuffixes: ["google.com"])
                 }, where: { ($0 as? UsageError) == .permissionDenied(
-                    "GeminiUsageBar can't read Firefox's cookie file. Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security. "
+                    "GeminiUsageBar can't read Firefox's cookie file. Switch GeminiUsageBar on in System Settings → Privacy & Security → Full Disk Access. "
                         + "If it's already on (for example after updating the app), remove GeminiUsageBar from the list and add it again."
                 ) })
                 _ = chmod(database.path, 0o644)
@@ -652,10 +652,7 @@ enum CookieChecks {
                 _ = chmod(fileURL.path, 0)
                 t.expectThrows("unreadable Safari file", {
                     _ = try importer.cookies(for: profiles[0], domainSuffixes: ["google.com"])
-                }, where: { ($0 as? UsageError) == .permissionDenied(
-                    "Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security to read Safari cookies. "
-                        + "If it's already on (for example after updating the app), remove GeminiUsageBar from the list and add it again."
-                ) })
+                }, where: { isFullDiskAccessError($0, about: "Safari's cookie file") })
                 _ = chmod(fileURL.path, 0o600)
             }
 
@@ -683,10 +680,12 @@ enum CookieChecks {
 
     static let regrantHint = "If it's already on (for example after updating the app), remove GeminiUsageBar from the list and add it again."
 
-    /// `permissionDenied` with the Full Disk Access advice about `subject` ("Firefox's profiles").
+    /// `permissionDenied` with the Full Disk Access advice about `subject` ("Firefox's profiles"),
+    /// worded the same for every browser.
     static func isFullDiskAccessError(_ error: Error, about subject: String) -> Bool {
         (error as? UsageError) == .permissionDenied(
-            "GeminiUsageBar can't read \(subject). Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security. " + regrantHint
+            "GeminiUsageBar can't read \(subject). Switch GeminiUsageBar on in System Settings → Privacy & Security → Full Disk Access. "
+                + regrantHint
         )
     }
 
@@ -768,6 +767,24 @@ enum CookieChecks {
                                where: { isOtherError($0, containing: "Unknown Firefox profile") })
                 t.expectEqual(BrowserProfile.lookup(placeholder.id, in: listed), placeholder, "listed placeholder found as is")
                 t.expectEqual(BrowserProfile.listedID(forSelection: placeholder.id, in: listed), placeholder.id)
+
+                // A real profile saved before protection hid it (e.g. after an app update): still
+                // resolved, flagged, so reading it asks for Full Disk Access, not "not configured".
+                let hidden = BrowserProfile.lookup("firefox:efgh5678.dev-edition-default", in: listed)
+                t.expectEqual(hidden, BrowserProfile(browser: .firefox, profileID: "efgh5678.dev-edition-default",
+                                                     displayName: "Firefox — dev-edition-default", needsFullDiskAccess: true))
+                if let hidden {
+                    t.expectThrows("hidden saved profile", { _ = try importer.cookies(for: hidden, domainSuffixes: ["google.com"]) },
+                                   where: { isFullDiskAccessError($0, about: "Firefox's cookie file") })
+                }
+                t.expectEqual(BrowserProfile.availableSelection("firefox:efgh5678.dev-edition-default", in: listed), hidden, "Settings shows it")
+                t.expectEqual(BrowserProfile.listedID(forSelection: "firefox:efgh5678.dev-edition-default", in: listed), nil,
+                              "no listed row stands for it (the placeholder may be another profile)")
+                t.expectEqual(BrowserProfile.lookup("firefox:/Elsewhere/abcd.work", in: listed)?.displayName, "Firefox — work",
+                              "absolute profile path named like its folder")
+                for id in ["firefox:./default/../../Outside", "firefox:../Outside", "firefox:", "firefox:a/./b", "chrome:Default", "safari:default", "opera"] {
+                    t.expectEqual(BrowserProfile.lookup(id, in: listed), nil, "\(id.debugDescription) isn't resolved")
+                }
             }
 
             // Only profiles.ini unreadable: folders are still found, but which one Firefox opens isn't known.
@@ -779,6 +796,10 @@ enum CookieChecks {
                     BrowserProfile(browser: .firefox, profileID: "abcd1234.default-release", displayName: "Firefox — default-release", needsFullDiskAccess: true),
                     BrowserProfile(browser: .firefox, profileID: "efgh5678.dev-edition-default", displayName: "Firefox — dev-edition-default", needsFullDiskAccess: true),
                 ], "placeholder first, every profile found flagged")
+                // Without profiles.ini the first folder may be another profile: no guessing.
+                t.expectThrows("placeholder while only profiles.ini is unreadable", { _ = try read(alias) },
+                               where: { isFullDiskAccessError($0, about: "Firefox's profiles") })
+                t.expectEqual(try read("efgh5678.dev-edition-default"), ["ff-dev-sid"], "a named profile still reads")
             }
 
             // Only Profiles/ unreadable.
@@ -877,6 +898,19 @@ enum CookieChecks {
                                where: { isFullDiskAccessError($0, about: "Google Chrome's profiles") })
                 t.expectThrows("traversal while protected", { _ = try read("../Chrome/Default") },
                                where: { isOtherError($0, containing: "No cookie database found") })
+
+                // "Profile 1", saved before protection hid it: resolved, flagged, and reading it
+                // asks for Full Disk Access before any Keychain access.
+                let hidden = BrowserProfile.lookup("chrome:Profile 1", in: listed)
+                t.expectEqual(hidden, BrowserProfile(browser: .chrome, profileID: "Profile 1", displayName: "Google Chrome — Profile 1", needsFullDiskAccess: true))
+                if let hidden {
+                    t.expectThrows("hidden saved profile", { _ = try importer.cookies(for: hidden, domainSuffixes: ["google.com"]) },
+                                   where: { isFullDiskAccessError($0, about: "Google Chrome's profiles") })
+                }
+                t.expectEqual(BrowserProfile.listedID(forSelection: "chrome:Profile 1", in: listed), nil, "Default doesn't stand for it")
+                for id in ["chrome:../Chrome/Default", "chrome:", "chrome:a/b", "brave:Default", "safari:default", "firefox:abcd1234.default-release"] {
+                    t.expectEqual(BrowserProfile.lookup(id, in: listed), nil, "\(id.debugDescription) isn't resolved")
+                }
             }
 
             // What macOS 27 does: the folder can't be listed and Local State can't be read, while
@@ -948,6 +982,13 @@ enum CookieChecks {
             t.expectEqual(BrowserProfile.listedID(forSelection: "chrome:Default", in: listed), "chrome:Default")
             t.expectEqual(BrowserProfile.listedID(forSelection: "chrome:Profile 9", in: listed), nil)
             t.expectEqual(chrome.menuTitle, chrome.displayName, "unflagged profiles have no note")
+
+            // What Settings shows: a placeholder only while some Firefox profile is listed.
+            t.expectEqual(BrowserProfile.availableSelection("chrome:Default", in: listed), chrome)
+            t.expectEqual(BrowserProfile.availableSelection("firefox:./default", in: listed)?.displayName, "Firefox — default profile (default-release)")
+            t.expectEqual(BrowserProfile.availableSelection("firefox:./default", in: [chrome, safari]), nil,
+                          "Firefox gone: not shown as connected (the store's read says what's wrong)")
+            t.expectEqual(BrowserProfile.availableSelection("chrome:Profile 9", in: listed), nil)
 
             // Saved before the flag existed: decodes unflagged. The flag never changes the id, which
             // is what settings, snapshot.json and the notification memory store.
