@@ -48,6 +48,25 @@ final class CookieScratch {
     }
 }
 
+/// Simulates macOS 27's privacy protection of browser data folders with file modes: a folder or
+/// file at mode 000 fails to open with EACCES, which the importer treats like the EPERM macOS
+/// returns without Full Disk Access. Without effect for root, so callers skip when `geteuid() == 0`.
+enum ProtectedPaths {
+    /// Sets `mode` on each of `urls` in order and returns the closure that restores the original
+    /// modes in reverse order. Call it in a `defer`, so the scratch folder can always be removed.
+    static func lock(_ urls: [URL], mode: mode_t = 0) -> () -> Void {
+        let original = urls.map { url -> (URL, mode_t) in
+            var info = stat()
+            _ = stat(url.path, &info)
+            return (url, info.st_mode & 0o7777)
+        }
+        for url in urls { _ = chmod(url.path, mode) }
+        return {
+            for (url, mode) in original.reversed() { _ = chmod(url.path, mode) }
+        }
+    }
+}
+
 /// Thread-safe log of what the injected Safe Storage closure saw (it runs inside `cookies(for:)`).
 final class CookieLookupLog: @unchecked Sendable {
     private let lock = NSLock()

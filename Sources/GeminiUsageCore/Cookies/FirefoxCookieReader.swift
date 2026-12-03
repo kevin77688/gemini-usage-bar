@@ -19,14 +19,48 @@ enum FirefoxCookieReader {
 
     // MARK: Discovery (filesystem + profiles.ini only)
 
+    /// Profile ID of "the profile Firefox opens by default", listed while macOS privacy protection
+    /// hides which profiles exist and resolved to `discover(home:).first` whenever cookies are read,
+    /// so a selection made before Full Disk Access keeps working once it is granted.
+    ///
+    /// It can never name a real profile: real IDs are a folder name, a path relative to `Profiles/`
+    /// taken from a standardized URL (never a "." component) or an absolute path. It is matched
+    /// as a whole and never used as a path, and `directory(forProfileID:)` refuses every other ID
+    /// with a "." or ".." component, so "./default/../x" can't reach anything.
+    static let defaultProfileAlias = "./default"
+
+    /// "Firefox — default profile"
+    static let defaultProfileLabel = "\(BrowserKind.firefox.displayName) — default profile"
+
+    /// The discovered profiles. While discovery is protected (`isProtected`) it can't be trusted
+    /// and usually finds nothing: the `defaultProfileAlias` placeholder comes first and every
+    /// profile is flagged `needsFullDiskAccess`.
     static func availableProfiles(home: URL) -> [BrowserProfile] {
         let profiles = discover(home: home)
+        let protected = isProtected(home: home)
         var nameCounts: [String: Int] = [:]
         for profile in profiles { nameCounts[profile.name, default: 0] += 1 }
-        return profiles.map { profile in
+        let found = profiles.map { profile in
             let label = (nameCounts[profile.name] ?? 0) > 1 ? "\(profile.name) (\(profile.id))" : profile.name
-            return BrowserProfile(browser: .firefox, profileID: profile.id, displayName: "\(BrowserKind.firefox.displayName) — \(label)")
+            return BrowserProfile(
+                browser: .firefox,
+                profileID: profile.id,
+                displayName: "\(BrowserKind.firefox.displayName) — \(label)",
+                needsFullDiskAccess: protected
+            )
         }
+        guard protected else { return found }
+        let placeholder = BrowserProfile(browser: .firefox, profileID: defaultProfileAlias, displayName: defaultProfileLabel, needsFullDiskAccess: true)
+        return [placeholder] + found
+    }
+
+    /// True when Firefox is installed (its folder exists, or can't even be looked at) but
+    /// `profiles.ini` or `Profiles/` can't be read (EPERM/EACCES): macOS 27 protecting other apps'
+    /// data from an app without Full Disk Access, or file modes.
+    static func isProtected(home: URL) -> Bool {
+        guard CookieFileErrors.presence(of: root(home: home)) != .missing else { return false }
+        return CookieFileErrors.readability(of: root(home: home).appendingPathComponent("profiles.ini")) == .protected
+            || CookieFileErrors.readability(of: profilesDirectory(home: home)) == .protected
     }
 
     /// Profiles that have a `cookies.sqlite`, install defaults first, then `Default=1`, then the rest
@@ -86,16 +120,25 @@ enum FirefoxCookieReader {
         return String(folder[folder.index(after: dot)...])
     }
 
-    /// Resolves a stored profile ID. Relative IDs may not escape `Profiles/`; absolute IDs must be
-    /// listed in profiles.ini.
+    /// Resolves a stored profile ID. `defaultProfileAlias` is the first discovered profile; relative
+    /// IDs may not escape `Profiles/`; absolute IDs must be listed in profiles.ini.
     static func directory(forProfileID id: String, home: URL) -> URL? {
-        guard !id.isEmpty, !id.contains("\0") else { return nil }
+        guard isWellFormedProfileID(id) else { return nil }
+        if id == defaultProfileAlias {
+            return discover(home: home).first?.directory
+        }
         if id.hasPrefix("/") {
             return discover(home: home).first { $0.id == id }?.directory
         }
-        let components = id.split(separator: "/")
-        guard !components.contains(where: { $0 == ".." || $0 == "." }) else { return nil }
         return profilesDirectory(home: home).appendingPathComponent(id, isDirectory: true)
+    }
+
+    /// The alias, an absolute path, or a path relative to `Profiles/` without "." or ".."
+    /// components (so it can't escape `Profiles/`).
+    static func isWellFormedProfileID(_ id: String) -> Bool {
+        guard !id.isEmpty, !id.contains("\0") else { return false }
+        if id == defaultProfileAlias || id.hasPrefix("/") { return true }
+        return !id.split(separator: "/").contains { $0 == ".." || $0 == "." }
     }
 
     struct INISection {
@@ -135,15 +178,35 @@ enum FirefoxCookieReader {
         return Date(timeIntervalSince1970: seconds)
     }
 
+    /// While privacy protection hides Firefox's profiles, every profile (the alias included) fails
+    /// with Full Disk Access advice rather than "unknown profile" or "no cookie database".
     static func cookies(home: URL, profileID: String, filter: CookieDomainFilter, temporaryRoot: URL) throws -> [BrowserCookie] {
+        let name = BrowserKind.firefox.displayName
+        guard isWellFormedProfileID(profileID) else {
+            throw UsageError.other("Unknown Firefox profile “\(profileID)”.")
+        }
         guard let directory = directory(forProfileID: profileID, home: home) else {
+            if isProtected(home: home) {
+                throw CookieFileErrors.fullDiskAccessDenied(reading: "\(name)'s profiles")
+            }
+            if profileID == defaultProfileAlias {
+                throw UsageError.other("No Firefox profile with cookies was found. Open Firefox once, then try again.")
+            }
             throw UsageError.other("Unknown Firefox profile “\(profileID)”.")
         }
         let database = directory.appendingPathComponent("cookies.sqlite")
-        guard FileManager.default.fileExists(atPath: database.path) else {
+        switch CookieFileErrors.presence(of: database) {
+        case .present:
+            break
+        case .protected:
+            throw CookieFileErrors.fullDiskAccessDenied(reading: "\(name)'s cookie file")
+        case .missing:
+            if isProtected(home: home) {
+                throw CookieFileErrors.fullDiskAccessDenied(reading: "\(name)'s profiles")
+            }
             throw UsageError.other("No cookie database found for Firefox profile “\(profileID)”. Open Firefox once, then try again.")
         }
-        return try CookieDatabaseSnapshot.withPrivateCopy(of: database, temporaryRoot: temporaryRoot, browserName: BrowserKind.firefox.displayName) { copy in
+        return try CookieDatabaseSnapshot.withPrivateCopy(of: database, temporaryRoot: temporaryRoot, browserName: name) { copy in
             try read(copy: copy, filter: filter)
         }
     }

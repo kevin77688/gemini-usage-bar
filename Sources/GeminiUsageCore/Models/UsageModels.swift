@@ -243,7 +243,8 @@ public enum UsageError: Error, Equatable, Hashable, Sendable, Codable, Localized
     case toolFailed(String)
     /// Keychain access denied/failed (e.g. "Chrome Safe Storage").
     case keychain(String)
-    /// macOS privacy permission missing (e.g. Full Disk Access for Safari cookies).
+    /// macOS privacy permission missing (Full Disk Access for Safari cookies, and on macOS 27 for
+    /// every browser's). The message says how to grant it; the popover offers to open the pane.
     case permissionDenied(String)
     case other(String)
 

@@ -147,18 +147,81 @@ public enum BrowserKind: String, Codable, CaseIterable, Sendable {
 public struct BrowserProfile: Codable, Hashable, Sendable, Identifiable {
     public var browser: BrowserKind
     /// Chromium: profile directory name ("Default", "Profile 1"). Firefox: profile folder path
-    /// relative to the Profiles dir. Safari: "default".
+    /// relative to the Profiles dir, or `firefoxDefaultProfileID`. Safari: "default".
     public var profileID: String
     /// e.g. "Google Chrome — Kevin (Default)".
     public var displayName: String
+    /// macOS privacy protection keeps this profile from GeminiUsageBar until it has Full Disk
+    /// Access: always Safari, and on macOS 27 any browser whose data folder couldn't be read.
+    /// A discovery result, not part of `id`; decodes as false from data saved without it.
+    public var needsFullDiskAccess: Bool
 
-    public init(browser: BrowserKind, profileID: String, displayName: String) {
+    public init(browser: BrowserKind, profileID: String, displayName: String, needsFullDiskAccess: Bool = false) {
         self.browser = browser
         self.profileID = profileID
         self.displayName = displayName
+        self.needsFullDiskAccess = needsFullDiskAccess
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        browser = try container.decode(BrowserKind.self, forKey: .browser)
+        profileID = try container.decode(String.self, forKey: .profileID)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        needsFullDiskAccess = try container.decodeIfPresent(Bool.self, forKey: .needsFullDiskAccess) ?? false
     }
 
     public var id: String { "\(browser.rawValue):\(profileID)" }
+
+    /// Appended to a flagged profile's name in menus and `--list-browsers`.
+    public static let fullDiskAccessNote = "(needs Full Disk Access)"
+
+    /// Menu item title: the display name, plus `fullDiskAccessNote` when flagged.
+    public var menuTitle: String {
+        needsFullDiskAccess ? "\(displayName) \(Self.fullDiskAccessNote)" : displayName
+    }
+
+    /// Firefox's `profileID` for "the profile Firefox opens by default", listed while macOS
+    /// privacy protection hides Firefox's profiles. Reading it reads the install's default profile.
+    public static let firefoxDefaultProfileID = FirefoxCookieReader.defaultProfileAlias
+
+    /// True for the Firefox default-profile placeholder (`firefoxDefaultProfileID`).
+    public var isFirefoxDefaultProfile: Bool {
+        browser == .firefox && profileID == Self.firefoxDefaultProfileID
+    }
+
+    /// The profile a saved selection `id` names, in `profiles` (an `availableProfiles()` result).
+    ///
+    /// The Firefox default-profile placeholder is only listed while Firefox's profiles are hidden;
+    /// once Full Disk Access is granted the list shows the real profiles instead, and a saved
+    /// placeholder selection resolves to "Firefox — default profile (<first Firefox profile>)",
+    /// which still reads the install's default profile. Any other `id` missing from `profiles`
+    /// gives nil.
+    public static func lookup(_ id: String, in profiles: [BrowserProfile]) -> BrowserProfile? {
+        if let match = profiles.first(where: { $0.id == id }) {
+            return match
+        }
+        let placeholder = BrowserProfile(browser: .firefox, profileID: firefoxDefaultProfileID, displayName: FirefoxCookieReader.defaultProfileLabel)
+        guard id == placeholder.id else { return nil }
+        guard let resolved = profiles.first(where: { $0.browser == .firefox }) else { return placeholder }
+        let prefix = "\(BrowserKind.firefox.displayName) — "
+        let name = resolved.displayName.hasPrefix(prefix) ? String(resolved.displayName.dropFirst(prefix.count)) : resolved.displayName
+        return BrowserProfile(
+            browser: .firefox,
+            profileID: firefoxDefaultProfileID,
+            displayName: "\(FirefoxCookieReader.defaultProfileLabel) (\(name))",
+            needsFullDiskAccess: resolved.needsFullDiskAccess
+        )
+    }
+
+    /// The `id` of the row in `profiles` that the saved selection `id` reads (for menu checkmarks
+    /// and "← selected"): its own row, or for a Firefox default-profile placeholder that is no
+    /// longer listed, the first Firefox profile. nil when no row matches.
+    public static func listedID(forSelection id: String, in profiles: [BrowserProfile]) -> String? {
+        if profiles.contains(where: { $0.id == id }) { return id }
+        guard lookup(id, in: profiles)?.isFirefoxDefaultProfile == true else { return nil }
+        return profiles.first { $0.browser == .firefox }?.id
+    }
 }
 
 /// Thread-safe (all stored state is immutable; the Chromium key cache is lock-protected).
@@ -188,10 +251,14 @@ public final class BrowserCookieImporter: @unchecked Sendable {
         self.keys = ChromiumKeyStore { browser in Data(try safeStoragePassword(browser.kind).utf8) }
     }
 
-    /// Installed browser profiles that have a cookie store on disk. Never prompts.
+    /// Installed browser profiles that have a cookie store on disk. Never prompts and never
+    /// touches the Keychain.
     ///
     /// Uses only the filesystem plus `Local State` (Chromium) and `profiles.ini` (Firefox). Safari is
-    /// listed when its cookie file exists or is present but protected (needs Full Disk Access).
+    /// listed when its cookie file exists or is present but protected, always flagged
+    /// `needsFullDiskAccess`. macOS 27 protects every browser's data folder: a browser whose folder
+    /// exists but can't be read is still listed, flagged — Chromium browsers with their "Default"
+    /// profile, Firefox with the `BrowserProfile.firefoxDefaultProfileID` placeholder.
     /// Order: Chrome, Arc, Brave, Edge, Chromium, Vivaldi, Opera, Firefox, Safari.
     public func availableProfiles() -> [BrowserProfile] {
         var profiles: [BrowserProfile] = []
@@ -200,14 +267,16 @@ public final class BrowserCookieImporter: @unchecked Sendable {
         }
         profiles += FirefoxCookieReader.availableProfiles(home: home)
         if SafariBinaryCookies.hasCookieStore(home: home) {
-            profiles.append(BrowserProfile(browser: .safari, profileID: "default", displayName: BrowserKind.safari.displayName))
+            profiles.append(BrowserProfile(browser: .safari, profileID: "default", displayName: BrowserKind.safari.displayName, needsFullDiskAccess: true))
         }
         return profiles
     }
 
     /// Reads cookies whose domain ends with one of `domainSuffixes` (e.g. ["google.com"]).
-    /// Chromium-family: may trigger a one-time macOS Keychain prompt for "<Browser> Safe Storage".
-    /// Safari: requires Full Disk Access (throws `UsageError.permissionDenied`).
+    /// Chromium-family: may trigger a one-time macOS Keychain prompt for "<Browser> Safe Storage",
+    /// but never while the database can't be read.
+    /// Safari, and on macOS 27 every browser: requires Full Disk Access (throws
+    /// `UsageError.permissionDenied` with that advice).
     /// Blocking — call off the main thread.
     ///
     /// Databases are read from a private copy that is deleted before returning. Expired cookies are

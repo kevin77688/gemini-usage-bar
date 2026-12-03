@@ -33,11 +33,24 @@ struct ChromiumBrowser: Sendable {
 enum ChromiumProfiles {
     private static let excludedDirectories: Set<String> = ["System Profile", "Guest Profile"]
 
+    /// Profiles with a cookie database. While the browser's folder is protected (it exists but
+    /// can't be listed, or `Local State` can't be read: macOS 27 without Full Disk Access) every
+    /// profile found is flagged `needsFullDiskAccess`, and "Default" is listed even when its
+    /// cookie file can't be looked at, so the browser doesn't silently vanish — unless `stat`
+    /// reports Default missing outright (a folder an uninstalled browser left behind).
     static func discover(_ browser: ChromiumBrowser, home: URL) -> [BrowserProfile] {
         let root = browser.root(home: home)
         let fileManager = FileManager.default
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else { return [] }
+        switch CookieFileErrors.presence(of: root) {
+        case .missing:
+            return []
+        case .present:
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else { return [] }
+        case .protected:
+            break
+        }
+        let rootIsProtected = isProtected(root: root)
 
         let names = profileNames(root: root)
         var candidates = Set(names.keys)
@@ -47,14 +60,57 @@ enum ChromiumProfiles {
         }
         candidates.subtract(excludedDirectories)
 
+        var flagged = Set<String>()
         let profileIDs = candidates
-            .filter { isSafeDirectoryName($0) && cookieDatabase(root: root, profileID: $0) != nil }
+            .filter { id in
+                guard isSafeDirectoryName(id) else { return false }
+                if cookieDatabase(root: root, profileID: id) != nil {
+                    if rootIsProtected { flagged.insert(id) }
+                    return true
+                }
+                // Hidden by privacy protection rather than absent.
+                if (rootIsProtected && id == "Default" && defaultProfileMayExist(root: root))
+                    || isProtectedProfileFolder(root: root, profileID: id) {
+                    flagged.insert(id)
+                    return true
+                }
+                return false
+            }
             .sorted(by: profileOrder)
         return profileIDs.map { id in
             let name = names[id].flatMap { $0.isEmpty ? nil : $0 }
             let label = name.map { "\(browser.kind.displayName) — \($0) (\(id))" } ?? "\(browser.kind.displayName) — \(id)"
-            return BrowserProfile(browser: browser.kind, profileID: id, displayName: label)
+            return BrowserProfile(browser: browser.kind, profileID: id, displayName: label, needsFullDiskAccess: flagged.contains(id))
         }
+    }
+
+    /// The browser's folder exists but can't be listed, or its `Local State` exists but can't be
+    /// read (EPERM/EACCES): profiles and their names can't be discovered.
+    static func isProtected(root: URL) -> Bool {
+        switch CookieFileErrors.presence(of: root) {
+        case .missing: return false
+        case .protected: return true
+        case .present:
+            return CookieFileErrors.readability(of: root) == .protected
+                || CookieFileErrors.readability(of: root.appendingPathComponent("Local State")) == .protected
+        }
+    }
+
+    /// In a protected `root`, a "Default" profile can't be ruled out: its folder or an Opera-style
+    /// root-level cookie store exists, or `stat` is denied. macOS 27 still lets `stat` through for
+    /// paths inside a protected folder, so only an outright ENOENT for all of them rules it out.
+    static func defaultProfileMayExist(root: URL) -> Bool {
+        [
+            root.appendingPathComponent("Default", isDirectory: true),
+            root.appendingPathComponent("Network/Cookies"),
+            root.appendingPathComponent("Cookies"),
+        ].contains { CookieFileErrors.presence(of: $0) != .missing }
+    }
+
+    /// A profile folder that exists (or can't be looked at) but can't be opened.
+    static func isProtectedProfileFolder(root: URL, profileID: String) -> Bool {
+        guard isSafeDirectoryName(profileID) else { return false }
+        return CookieFileErrors.readability(of: root.appendingPathComponent(profileID, isDirectory: true)) == .protected
     }
 
     /// The live cookie database of a profile: `<profile>/Cookies` or `<profile>/Network/Cookies`
@@ -165,12 +221,21 @@ struct ChromiumCookieReader {
         return !site.isEmpty && (domain == site || domain.hasSuffix("." + site))
     }
 
+    /// Protection (no Full Disk Access) fails with `permissionDenied` before the Keychain is asked:
+    /// a database that can't be found because its folder is protected fails here, one that can't be
+    /// copied fails in `withPrivateCopy`, and only `read` of a private copy requests the Safe
+    /// Storage key.
     func cookies(home: URL, profileID: String, filter: CookieDomainFilter, temporaryRoot: URL) throws -> [BrowserCookie] {
         let root = browser.root(home: home)
+        let name = browser.kind.displayName
         guard let database = ChromiumProfiles.cookieDatabase(root: root, profileID: profileID) else {
-            throw UsageError.other("No cookie database found for \(browser.kind.displayName) profile “\(profileID)”. Open the browser once, then try again.")
+            if ChromiumProfiles.isSafeDirectoryName(profileID),
+               ChromiumProfiles.isProtected(root: root) || ChromiumProfiles.isProtectedProfileFolder(root: root, profileID: profileID) {
+                throw CookieFileErrors.fullDiskAccessDenied(reading: "\(name)'s profiles")
+            }
+            throw UsageError.other("No cookie database found for \(name) profile “\(profileID)”. Open the browser once, then try again.")
         }
-        return try CookieDatabaseSnapshot.withPrivateCopy(of: database, temporaryRoot: temporaryRoot, browserName: browser.kind.displayName) { copy in
+        return try CookieDatabaseSnapshot.withPrivateCopy(of: database, temporaryRoot: temporaryRoot, browserName: name) { copy in
             try read(copy: copy, filter: filter)
         }
     }

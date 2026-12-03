@@ -13,6 +13,9 @@ enum CookieChecks {
         chromiumPartitionedCookies(t)
         firefoxImport(t)
         safariImport(t)
+        firefoxFullDiskAccess(t)
+        chromiumFullDiskAccess(t)
+        profileLookupAndCoding(t)
     }
 
     static let usageURL = URL(string: "https://gemini.google.com/u/0/usage")!
@@ -630,7 +633,9 @@ enum CookieChecks {
 
             let fileURL = try scratch.write(file, to: containerPath)
             let profiles = importer.availableProfiles()
-            t.expectEqual(profiles, [BrowserProfile(browser: .safari, profileID: "default", displayName: "Safari")])
+            t.expectEqual(profiles, [BrowserProfile(browser: .safari, profileID: "default", displayName: "Safari", needsFullDiskAccess: true)],
+                          "Safari is always flagged")
+            t.expectEqual(profiles.first?.menuTitle, "Safari (needs Full Disk Access)")
 
             let cookies = try importer.cookies(for: profiles[0], domainSuffixes: ["google.com"])
             t.expectEqual(cookies.map(\.name), ["SID", "GEMINI_HOST", "__Secure-1PSID", "OLD", "PREF"], "both pages parsed, other domains filtered")
@@ -671,6 +676,295 @@ enum CookieChecks {
             let legacyImporter = BrowserCookieImporter(homeDirectory: legacy.home, temporaryDirectory: legacy.tmp) { _ in "unused" }
             t.expectEqual(legacyImporter.availableProfiles().map(\.id), ["safari:default"])
             t.expectEqual(try legacyImporter.cookies(for: profiles[0], domainSuffixes: ["google.com"]).map(\.name), ["__Secure-1PSID", "OLD", "PREF"])
+        }
+    }
+
+    // MARK: - Full Disk Access (macOS 27 protects every browser's data folder)
+
+    static let regrantHint = "If it's already on (for example after updating the app), remove GeminiUsageBar from the list and add it again."
+
+    /// `permissionDenied` with the Full Disk Access advice about `subject` ("Firefox's profiles").
+    static func isFullDiskAccessError(_ error: Error, about subject: String) -> Bool {
+        (error as? UsageError) == .permissionDenied(
+            "GeminiUsageBar can't read \(subject). Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security. " + regrantHint
+        )
+    }
+
+    static func isOtherError(_ error: Error, containing text: String) -> Bool {
+        guard case UsageError.other(let message)? = error as? UsageError else { return false }
+        return message.contains(text)
+    }
+
+    static func firefoxFullDiskAccess(_ t: CheckRunner) {
+        t.suite("Cookies: Firefox without Full Disk Access") {
+            // File modes can't stop root; the protection can't be simulated then.
+            guard geteuid() != 0 else { return }
+            let scratch = try CookieScratch()
+            defer { scratch.remove() }
+            let firefoxRoot = "Library/Application Support/Firefox"
+            // The install default is listed second, so resolving the placeholder must use the
+            // install section, not the order of the profile sections.
+            try scratch.write("""
+                [Profile1]
+                Name=dev-edition-default
+                IsRelative=1
+                Path=Profiles/efgh5678.dev-edition-default
+
+                [Profile0]
+                Name=default-release
+                IsRelative=1
+                Path=Profiles/abcd1234.default-release
+                Default=1
+
+                [Install4F96D1932A9F858E]
+                Default=Profiles/abcd1234.default-release
+                Locked=1
+                """, to: "\(firefoxRoot)/profiles.ini")
+            let futureSeconds = Int64(future.timeIntervalSince1970)
+            func writeDatabase(_ relative: String, sid: String) throws {
+                let writer = try CookieSQLiteWriter(path: scratch.homeFile("\(firefoxRoot)/\(relative)/cookies.sqlite"))
+                try writer.exec(CookieDatabaseFixture.firefoxSchema)
+                try CookieDatabaseFixture.insertFirefox(.init(host: ".google.com", name: "SID", value: sid, expiry: futureSeconds, created: 1), into: writer)
+                writer.close()
+            }
+            try writeDatabase("Profiles/abcd1234.default-release", sid: "ff-default-sid")
+            try writeDatabase("Profiles/efgh5678.dev-edition-default", sid: "ff-dev-sid")
+            // A Firefox database outside Profiles/ that only a path traversal could reach.
+            try writeDatabase("Outside", sid: "outside-sid")
+
+            let log = CookieLookupLog()
+            let importer = BrowserCookieImporter(homeDirectory: scratch.home, temporaryDirectory: scratch.tmp) { kind in
+                log.record(kind.rawValue)
+                throw UsageError.keychain("Firefox needs no Keychain")
+            }
+            let alias = BrowserProfile.firefoxDefaultProfileID
+            let placeholder = BrowserProfile(browser: .firefox, profileID: alias, displayName: "Firefox — default profile", needsFullDiskAccess: true)
+            let ini = scratch.home.appendingPathComponent("\(firefoxRoot)/profiles.ini")
+            let profilesDir = scratch.home.appendingPathComponent("\(firefoxRoot)/Profiles", isDirectory: true)
+            func read(_ profileID: String) throws -> [String] {
+                try importer.cookies(for: BrowserProfile(browser: .firefox, profileID: profileID, displayName: "x"), domainSuffixes: ["google.com"]).map(\.value)
+            }
+
+            t.expect(alias.split(separator: "/").contains("."), "the alias has a \".\" component, which no real profile ID has")
+            t.expectEqual(placeholder.id, "firefox:./default")
+            t.expect(placeholder.isFirefoxDefaultProfile)
+
+            // profiles.ini and Profiles/ both unreadable: what macOS 27 shows the app.
+            do {
+                let restore = ProtectedPaths.lock([ini, profilesDir])
+                defer { restore() }
+                let listed = importer.availableProfiles()
+                t.expectEqual(listed, [placeholder], "Firefox stays listed, as a flagged placeholder")
+                t.expectEqual(listed.first?.menuTitle, "Firefox — default profile (needs Full Disk Access)")
+                t.expectThrows("placeholder while protected", { _ = try read(alias) },
+                               where: { isFullDiskAccessError($0, about: "Firefox's profiles") })
+                t.expectThrows("real profile while protected", { _ = try read("abcd1234.default-release") },
+                               where: { isFullDiskAccessError($0, about: "Firefox's cookie file") })
+                t.expectThrows("unlisted profile while protected: not \"no cookie database\"", { _ = try read("missing.default") },
+                               where: { isFullDiskAccessError($0, about: "Firefox's cookie file") })
+                t.expectThrows("absolute profile while protected: not \"unknown profile\"", { _ = try read("/Elsewhere/abcd.default") },
+                               where: { isFullDiskAccessError($0, about: "Firefox's profiles") })
+                t.expectThrows("traversal while protected", { _ = try read("./default/../../Outside") },
+                               where: { isOtherError($0, containing: "Unknown Firefox profile") })
+                t.expectEqual(BrowserProfile.lookup(placeholder.id, in: listed), placeholder, "listed placeholder found as is")
+                t.expectEqual(BrowserProfile.listedID(forSelection: placeholder.id, in: listed), placeholder.id)
+            }
+
+            // Only profiles.ini unreadable: folders are still found, but which one Firefox opens isn't known.
+            do {
+                let restore = ProtectedPaths.lock([ini])
+                defer { restore() }
+                t.expectEqual(importer.availableProfiles(), [
+                    placeholder,
+                    BrowserProfile(browser: .firefox, profileID: "abcd1234.default-release", displayName: "Firefox — default-release", needsFullDiskAccess: true),
+                    BrowserProfile(browser: .firefox, profileID: "efgh5678.dev-edition-default", displayName: "Firefox — dev-edition-default", needsFullDiskAccess: true),
+                ], "placeholder first, every profile found flagged")
+            }
+
+            // Only Profiles/ unreadable.
+            do {
+                let restore = ProtectedPaths.lock([profilesDir])
+                defer { restore() }
+                t.expectEqual(importer.availableProfiles(), [placeholder])
+                t.expectThrows("profile folder hidden", { _ = try read("efgh5678.dev-edition-default") },
+                               where: { isFullDiskAccessError($0, about: "Firefox's cookie file") })
+            }
+
+            // Access granted: the real profiles, unflagged, and no placeholder.
+            let listed = importer.availableProfiles()
+            t.expectEqual(listed, [
+                BrowserProfile(browser: .firefox, profileID: "abcd1234.default-release", displayName: "Firefox — default-release"),
+                BrowserProfile(browser: .firefox, profileID: "efgh5678.dev-edition-default", displayName: "Firefox — dev-edition-default"),
+            ])
+            // A placeholder saved before the grant keeps working: it reads the install default.
+            let resolved = BrowserProfile.lookup(placeholder.id, in: listed)
+            t.expectEqual(resolved, BrowserProfile(browser: .firefox, profileID: alias, displayName: "Firefox — default profile (default-release)"),
+                          "saved placeholder resolved with the default profile's name")
+            t.expectEqual(BrowserProfile.listedID(forSelection: placeholder.id, in: listed), "firefox:abcd1234.default-release",
+                          "the row it reads is the one marked selected")
+            if let resolved {
+                t.expectEqual(try importer.cookies(for: resolved, domainSuffixes: ["google.com"]).map(\.value), ["ff-default-sid"],
+                              "placeholder reads the install's default profile")
+            }
+            t.expectEqual(try read(alias), ["ff-default-sid"], "the flag on a stale placeholder doesn't matter")
+            t.expectEqual(try read("efgh5678.dev-edition-default"), ["ff-dev-sid"])
+
+            // The alias is matched whole and never used as a path.
+            for id in ["./default/../../Outside", "./default/..", "./default/../abcd1234.default-release", "./default/", ".//default",
+                       "./Default", "./abcd1234.default-release", "../Outside", "./../Outside", "./default/./x", "./default\0"] {
+                t.expectThrows("traversal attempt \(id.debugDescription)", { _ = try read(id) },
+                               where: { isOtherError($0, containing: "Unknown Firefox profile") })
+            }
+            t.expectEqual(BrowserProfile.lookup("firefox:./default/../../Outside", in: listed), nil, "lookup matches the alias exactly")
+            t.expectEqual(BrowserProfile.lookup("chrome:./default", in: listed), nil, "only Firefox has the alias")
+            t.expectEqual(log.entries, [], "Firefox never uses the Keychain")
+            t.expectEqual(scratch.leftoverTempEntries(), [], "temporary copies deleted")
+
+            // Firefox installed without any profile yet: the placeholder fails with a clear error.
+            let bare = try CookieScratch()
+            defer { bare.remove() }
+            try FileManager.default.createDirectory(at: bare.home.appendingPathComponent("\(firefoxRoot)/Profiles"), withIntermediateDirectories: true)
+            let bareImporter = BrowserCookieImporter(homeDirectory: bare.home, temporaryDirectory: bare.tmp) { _ in "unused" }
+            t.expectEqual(bareImporter.availableProfiles(), [], "nothing to list, nothing protected")
+            t.expectThrows("placeholder without profiles", {
+                _ = try bareImporter.cookies(for: placeholder, domainSuffixes: ["google.com"])
+            }, where: { isOtherError($0, containing: "No Firefox profile with cookies was found") })
+            t.expectEqual(BrowserProfile.lookup(placeholder.id, in: []),
+                          BrowserProfile(browser: .firefox, profileID: alias, displayName: "Firefox — default profile"),
+                          "a saved placeholder resolves even with no Firefox listed (the read says what's wrong)")
+            t.expectEqual(BrowserProfile.listedID(forSelection: placeholder.id, in: []), nil)
+        }
+    }
+
+    static func chromiumFullDiskAccess(_ t: CheckRunner) {
+        t.suite("Cookies: Chromium without Full Disk Access") {
+            guard geteuid() != 0 else { return }
+            let scratch = try CookieScratch()
+            defer { scratch.remove() }
+            let chromeRoot = "Library/Application Support/Google/Chrome"
+            typealias Row = CookieDatabaseFixture.ChromiumRow
+            try scratch.write(#"{"profile":{"info_cache":{"Default":{"name":"Work"},"Profile 1":{"name":"Personal"}}}}"#, to: "\(chromeRoot)/Local State")
+            for (profileID, value) in [("Default", "work-sid"), ("Profile 1", "personal-sid")] {
+                let writer = try CookieSQLiteWriter(path: scratch.homeFile("\(chromeRoot)/\(profileID)/Cookies"))
+                try writer.exec(CookieDatabaseFixture.chromiumSchema)
+                try writer.exec("INSERT INTO meta VALUES('version','24');")
+                let encrypted = CookieCryptoFixture.chromiumEncryptedValue(value, hostKey: ".google.com", storageInput: katStorageInput, databaseVersion: 24)
+                try CookieDatabaseFixture.insertChromium(Row(host: ".google.com", name: "SID", encrypted: encrypted, expires: future, created: 1), into: writer)
+                writer.close()
+            }
+
+            let log = CookieLookupLog()
+            let importer = BrowserCookieImporter(homeDirectory: scratch.home, temporaryDirectory: scratch.tmp) { kind in
+                log.record(kind.rawValue)
+                return katStorageInput
+            }
+            let root = scratch.home.appendingPathComponent(chromeRoot, isDirectory: true)
+            let flaggedDefault = BrowserProfile(browser: .chrome, profileID: "Default", displayName: "Google Chrome — Default", needsFullDiskAccess: true)
+            func read(_ profileID: String) throws -> [String] {
+                try importer.cookies(for: BrowserProfile(browser: .chrome, profileID: profileID, displayName: "x"), domainSuffixes: ["google.com"]).map(\.value)
+            }
+
+            // The whole folder unreadable: nothing inside can even be looked at.
+            do {
+                let restore = ProtectedPaths.lock([root])
+                defer { restore() }
+                let listed = importer.availableProfiles()
+                t.expectEqual(listed, [flaggedDefault], "Default listed and flagged although its cookie file can't be looked at")
+                t.expectEqual(listed.first?.menuTitle, "Google Chrome — Default (needs Full Disk Access)")
+                t.expectThrows("Default while protected", { _ = try read("Default") },
+                               where: { isFullDiskAccessError($0, about: "Google Chrome's profiles") })
+                t.expectThrows("another profile while protected: not \"no cookie database\"", { _ = try read("Profile 1") },
+                               where: { isFullDiskAccessError($0, about: "Google Chrome's profiles") })
+                t.expectThrows("traversal while protected", { _ = try read("../Chrome/Default") },
+                               where: { isOtherError($0, containing: "No cookie database found") })
+            }
+
+            // What macOS 27 does: the folder can't be listed and Local State can't be read, while
+            // stat of Default/Cookies still works but opening it doesn't.
+            do {
+                let restoreFiles = ProtectedPaths.lock([root.appendingPathComponent("Local State"), root.appendingPathComponent("Default/Cookies")])
+                defer { restoreFiles() }
+                let restoreRoot = ProtectedPaths.lock([root], mode: 0o100)
+                defer { restoreRoot() }
+                t.expectEqual(importer.availableProfiles(), [flaggedDefault], "found through stat, flagged; Profile 1 can't be discovered")
+                t.expectThrows("Default's cookie file can't be opened", { _ = try read("Default") },
+                               where: { isFullDiskAccessError($0, about: "Google Chrome's cookie file") })
+            }
+            // A browser folder that can't be listed, where stat still works (as on macOS 27).
+            let braveRoot = scratch.home.appendingPathComponent("Library/Application Support/BraveSoftware/Brave-Browser", isDirectory: true)
+            try scratch.write(Data(), to: "Library/Application Support/BraveSoftware/Brave-Browser/Profile 3/Cookies")
+            try scratch.write("{}", to: "Library/Application Support/BraveSoftware/Brave-Browser/Local State")
+            func braveWhileProtected() -> [BrowserProfile] {
+                let restoreFiles = ProtectedPaths.lock([braveRoot.appendingPathComponent("Local State")])
+                defer { restoreFiles() }
+                let restoreRoot = ProtectedPaths.lock([braveRoot], mode: 0o100)
+                defer { restoreRoot() }
+                return importer.availableProfiles().filter { $0.browser == .brave }
+            }
+            // No Default folder (stat says ENOENT), like the folder an uninstalled browser leaves:
+            // nothing to offer, rather than a phantom "Brave — Default".
+            t.expectEqual(braveWhileProtected(), [], "stat rules Default out")
+            // A Default folder whose cookie file isn't there (yet): listed, so Brave doesn't vanish.
+            try scratch.write("{}", to: "Library/Application Support/BraveSoftware/Brave-Browser/Default/Preferences")
+            t.expectEqual(braveWhileProtected(), [BrowserProfile(browser: .brave, profileID: "Default", displayName: "Brave — Default", needsFullDiskAccess: true)])
+            do {
+                let restoreRoot = ProtectedPaths.lock([braveRoot])
+                defer { restoreRoot() }
+                t.expectThrows("Brave Default while protected", {
+                    _ = try importer.cookies(for: BrowserProfile(browser: .brave, profileID: "Default", displayName: "x"), domainSuffixes: ["google.com"])
+                }, where: { isFullDiskAccessError($0, about: "Brave's profiles") })
+            }
+            try FileManager.default.removeItem(at: braveRoot.deletingLastPathComponent())
+            t.expectEqual(log.entries, [], "the Safe Storage key is never requested while the database can't be read")
+            t.expectEqual(scratch.leftoverTempEntries(), [], "temporary copies deleted")
+
+            // Access granted: names from Local State, unflagged, and the Keychain is asked once.
+            t.expectEqual(importer.availableProfiles(), [
+                BrowserProfile(browser: .chrome, profileID: "Default", displayName: "Google Chrome — Work (Default)"),
+                BrowserProfile(browser: .chrome, profileID: "Profile 1", displayName: "Google Chrome — Personal (Profile 1)"),
+            ])
+            t.expectEqual(try read("Default"), ["work-sid"])
+            t.expectEqual(try read("Profile 1"), ["personal-sid"])
+            t.expectEqual(log.entries, ["chrome"])
+            t.expectThrows("unknown profile with access", { _ = try read("Profile 9") },
+                           where: { isOtherError($0, containing: "No cookie database found") })
+        }
+    }
+
+    // MARK: - Profile lookup and saved data
+
+    static func profileLookupAndCoding(_ t: CheckRunner) {
+        t.suite("Cookies: profile lookup and coding") {
+            let chrome = BrowserProfile(browser: .chrome, profileID: "Default", displayName: "Google Chrome — Work (Default)")
+            let firefox = BrowserProfile(browser: .firefox, profileID: "abcd1234.default-release", displayName: "Firefox — default-release")
+            let safari = BrowserProfile(browser: .safari, profileID: "default", displayName: "Safari", needsFullDiskAccess: true)
+            let listed = [chrome, firefox, safari]
+            t.expectEqual(BrowserProfile.lookup("chrome:Default", in: listed), chrome)
+            t.expectEqual(BrowserProfile.lookup("safari:default", in: listed), safari)
+            t.expectEqual(BrowserProfile.lookup("chrome:Profile 9", in: listed), nil, "unknown profiles aren't invented")
+            t.expectEqual(BrowserProfile.lookup("", in: listed), nil)
+            t.expectEqual(BrowserProfile.lookup("firefox:./default", in: listed)?.displayName, "Firefox — default profile (default-release)")
+            t.expectEqual(BrowserProfile.lookup("firefox:./default", in: [chrome, safari])?.displayName, "Firefox — default profile")
+            t.expectEqual(BrowserProfile.listedID(forSelection: "chrome:Default", in: listed), "chrome:Default")
+            t.expectEqual(BrowserProfile.listedID(forSelection: "chrome:Profile 9", in: listed), nil)
+            t.expectEqual(chrome.menuTitle, chrome.displayName, "unflagged profiles have no note")
+
+            // Saved before the flag existed: decodes unflagged. The flag never changes the id, which
+            // is what settings, snapshot.json and the notification memory store.
+            let legacy = Data(#"{"browser":"firefox","profileID":"abcd1234.default-release","displayName":"Firefox — default-release"}"#.utf8)
+            let decoded = try JSONDecoder().decode(BrowserProfile.self, from: legacy)
+            t.expectEqual(decoded, firefox, "JSON without needsFullDiskAccess decodes")
+            t.expect(!decoded.needsFullDiskAccess)
+            let flagged = BrowserProfile(browser: .chrome, profileID: "Default", displayName: "Google Chrome — Default", needsFullDiskAccess: true)
+            let roundTrip = try JSONDecoder().decode([BrowserProfile].self, from: JSONEncoder().encode([flagged, decoded]))
+            t.expectEqual(roundTrip, [flagged, decoded], "round trip keeps the flag")
+            t.expectEqual(flagged.id, "chrome:Default", "id without the flag")
+            t.expectThrows("missing required key", {
+                _ = try JSONDecoder().decode(BrowserProfile.self, from: Data(#"{"browser":"chrome","displayName":"x"}"#.utf8))
+            })
+            let identity = StoreRules.geminiCredentialIdentity(source: "browser", accountIndex: 1, browserProfileID: "firefox:./default")
+            t.expectEqual(identity, "browser|1|firefox:./default")
+            t.expectEqual(StoreRules.credential(ofIdentity: identity), "browser|firefox:./default", "alias survives identity parsing")
         }
     }
 }

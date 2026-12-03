@@ -42,10 +42,7 @@ enum CookieDatabaseSnapshot {
             try fileManager.copyItem(at: database, to: copy)
         } catch {
             if CookieFileErrors.isPermissionError(error) {
-                throw UsageError.permissionDenied(
-                    "GeminiUsageBar can't read \(browserName)'s cookie file. Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security. "
-                        + CookieFileErrors.fullDiskAccessRegrantHint
-                )
+                throw CookieFileErrors.fullDiskAccessDenied(reading: "\(browserName)'s cookie file")
             }
             if CookieFileErrors.isMissingFile(error) {
                 throw UsageError.other("\(browserName)'s cookie database disappeared while reading it. Try again.")
@@ -110,6 +107,16 @@ enum CookieFileErrors {
     static let fullDiskAccessRegrantHint =
         "If it's already on (for example after updating the app), remove GeminiUsageBar from the list and add it again."
 
+    /// macOS privacy protection (Full Disk Access) keeps `subject` ("Firefox's profiles") from
+    /// GeminiUsageBar. macOS 27 protects every browser's data folder this way, and only Full Disk
+    /// Access, which the user switches on in System Settings, lifts it.
+    static func fullDiskAccessDenied(reading subject: String) -> UsageError {
+        .permissionDenied(
+            "GeminiUsageBar can't read \(subject). Allow Full Disk Access for GeminiUsageBar in System Settings → Privacy & Security. "
+                + fullDiskAccessRegrantHint
+        )
+    }
+
     static func isPermissionError(_ error: Error) -> Bool {
         posixCode(of: error).map { $0 == EPERM || $0 == EACCES }
             ?? ((error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == NSFileReadNoPermissionError)
@@ -143,6 +150,24 @@ enum CookieFileErrors {
     static func presence(of url: URL) -> Presence {
         var info = stat()
         if stat(url.path, &info) == 0 { return .present }
+        let code = errno
+        return (code == EPERM || code == EACCES) ? .protected : .missing
+    }
+
+    /// Whether a folder can be listed or a file read: opens `url` read-only (non-blocking, so a
+    /// FIFO can't stall it) and closes it again, reading nothing.
+    /// `.protected` on EPERM/EACCES: privacy protection such as macOS 27's for other apps' data
+    /// folders, which `stat` alone doesn't always reveal, or plain file modes. `.missing` on
+    /// ENOENT and every other failure.
+    ///
+    /// Never prompts: the protection of browser data folders doesn't allow prompting, and Full
+    /// Disk Access is only ever switched on by the user in System Settings.
+    static func readability(of url: URL) -> Presence {
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY)
+        if descriptor >= 0 {
+            close(descriptor)
+            return .present
+        }
         let code = errno
         return (code == EPERM || code == EACCES) ? .protected : .missing
     }
