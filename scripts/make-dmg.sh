@@ -15,8 +15,8 @@
 #                           `diskutil image attach` exists (exercises the older-macOS path)
 #
 # Nothing here launches the app or any part of it: the image is checked by mounting it read-only
-# (`diskutil image attach` where the system has it, `hdiutil attach` otherwise) and verifying the
-# app's signature.
+# (`diskutil image attach` where the system has it, `hdiutil attach` otherwise, or as a fallback
+# when the diskutil attach fails) and verifying the app's signature.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -125,25 +125,29 @@ WORK="$(mktemp -d -t geminiusagebar-dmg)"
 MOUNT=""            # set from just before the attach until the image is detached again
 ATTACH_TOOL=""
 ATTACHED_BEFORE=""  # devices already attached from $DMG's path before the check (normally none)
+
+# After a check stopped with the image attached, or halfway through attaching it (a device with or
+# without a mounted volume): detaches every device this run attached from $DMG, then whatever is
+# still mounted at $MOUNT in case `hdiutil info` could not name it. Fails while $MOUNT is still a
+# mount point.
+detach_leftovers() {
+  local dev
+  for dev in $(attached_devices "$DMG"); do
+    if [[ " $ATTACHED_BEFORE " != *" $dev "* ]]; then
+      detach_image "/dev/$dev" force >/dev/null 2>&1 || true
+    fi
+  done
+  if is_mount_point "$MOUNT"; then
+    detach_image "$MOUNT" force >/dev/null 2>&1 || true
+  fi
+  ! is_mount_point "$MOUNT"
+}
+
 cleanup() {
-  if [[ -n "$MOUNT" ]]; then
-    # The check stopped with the image attached, or halfway through attaching it (a device with
-    # or without a mounted volume): detach every device this run attached from $DMG, then
-    # whatever is still mounted at $MOUNT in case `hdiutil info` could not name it.
-    local dev
-    for dev in $(attached_devices "$DMG"); do
-      if [[ " $ATTACHED_BEFORE " != *" $dev "* ]]; then
-        detach_image "/dev/$dev" force >/dev/null 2>&1 || true
-      fi
-    done
-    if is_mount_point "$MOUNT"; then
-      detach_image "$MOUNT" force >/dev/null 2>&1 || true
-    fi
-    if is_mount_point "$MOUNT"; then
-      # Never `rm -rf` through a mounted volume.
-      echo "warning: could not unmount $MOUNT; leaving $WORK in place" >&2
-      return
-    fi
+  if [[ -n "$MOUNT" ]] && ! detach_leftovers; then
+    # Never `rm -rf` through a mounted volume.
+    echo "warning: could not unmount $MOUNT; leaving $WORK in place" >&2
+    return
   fi
   rm -rf "$WORK"
 }
@@ -205,7 +209,25 @@ ATTACHED_BEFORE="$(attached_devices "$DMG" | tr '\n' ' ')"
 MOUNT="$WORK/mount"
 mkdir -p "$MOUNT"
 log "Mounting it read-only ($ATTACH_TOOL)"
-attach_image
+if ! attach_image; then
+  [[ "$ATTACH_TOOL" == "diskutil" ]] || exit 1
+  # The probe can't tell whether every option works on this system (an older macOS, such as the
+  # CI runner's): fall back once to the `hdiutil attach` that always worked there.
+  log "diskutil image attach failed; mounting with hdiutil instead"
+  if ! detach_leftovers; then
+    echo "error: could not undo the failed attach at $MOUNT" >&2
+    exit 1
+  fi
+  ATTACH_TOOL=hdiutil
+  attach_image
+fi
+# The whole disk behind the volume: once a detach attempt has unmounted the volume, $MOUNT no
+# longer names the image, so the detach below (and its retries) targets the device.
+DETACH_TARGET="$MOUNT"
+DEVICE="$(diskutil info -plist "$MOUNT" 2>/dev/null | plutil -extract ParentWholeDisk raw -o - - 2>/dev/null)" || DEVICE=""
+if [[ "$DEVICE" =~ ^disk[0-9]+$ ]]; then
+  DETACH_TARGET="/dev/$DEVICE"
+fi
 MOUNTED_APP="$MOUNT/$APP_NAME.app"
 [[ -d "$MOUNTED_APP" ]] || { echo "error: $APP_NAME.app is missing from the image" >&2; exit 1; }
 [[ "$(readlink "$MOUNT/Applications")" == "/Applications" ]] \
@@ -218,11 +240,11 @@ if ! grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\([^)]*runtime' <<<"$MOUNTED
 fi
 # Unmounting right after the checks can briefly fail while something still has the volume open.
 for ATTEMPT in 1 2 3; do
-  if detach_image "$MOUNT"; then
+  if detach_image "$DETACH_TARGET"; then
     break
   fi
   if [[ "$ATTEMPT" == 3 ]]; then
-    echo "error: could not detach the image from $MOUNT" >&2
+    echo "error: could not detach the image ($DETACH_TARGET, mounted at $MOUNT)" >&2
     exit 1
   fi
   log "Detaching the image failed (attempt $ATTEMPT); retrying"
